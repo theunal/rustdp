@@ -1,0 +1,42 @@
+[package]
+name = "rustdp"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100.1"
+description = "ASP.NET Core Data Protection style encryption with a managed key ring"
+
+[features]
+default = []
+sqlite = ["dep:rusqlite"]
+redis = ["dep:redis"]
+certificate = ["dep:rsa", "dep:x509-cert", "getrandom/sys_rng"]
+dpapi = ["dep:windows-sys"]
+
+[dependencies]
+aes-gcm = "0.11.1"
+base64 = "0.23.1"
+chacha20poly1305 = "0.11.0"
+getrandom = "0.4.4"
+hkdf = "0.13.0"
+hmac = "0.13.0"
+tracing = "0.1.45"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+sha2 = "0.11.3"
+subtle = "2.6.1"
+thiserror = "2.0.27"
+zeroize = "1.9.2"
+rusqlite = { version = "0.44", features = ["bundled"], optional = true }
+redis = { version = "1.8.6", optional = true }
+rsa = { version = "0.10", optional = true }
+x509-cert = { version = "0.3.2", optional = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Security_Cryptography"], optional = true }
+
+[dev-dependencies]
+criterion = { version = "0.8.2", default-features = false, features = ["cargo_bench_support"] }
+
+[[bench]]
+name = "protect"
+harness = false
