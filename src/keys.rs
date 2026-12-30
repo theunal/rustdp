@@ -2,7 +2,7 @@
 
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex, RwLock},
+    sync::{Arc, Condvar, Mutex, RwLock},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -13,7 +13,10 @@ use sha2::Sha256;
 use tracing::{error, info, warn};
 use zeroize::Zeroizing;
 
-use crate::{Error, Result, encryptor::KeyEncryptor, repository::KeyRepository};
+use crate::{
+    Error, Result, crypto::AuthenticatedEncryptor, encryptor::KeyEncryptor,
+    repository::KeyRepository,
+};
 
 pub(crate) const DAY: u64 = 24 * 3600;
 /// A successor is created this long before the current key expires, so all instances see it.
@@ -22,11 +25,60 @@ const CLOCK_SKEW: u64 = 300;
 
 pub type KeyId = [u8; 16];
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// Cipher used for payload encryption.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EncryptionAlgorithm {
+    Aes128Cbc,
+    Aes192Cbc,
+    Aes256Cbc,
+    Aes128Gcm,
+    Aes192Gcm,
+    Aes256Gcm,
+    ChaCha20Poly1305,
+}
+
+/// MAC used when encryption is one of the CBC modes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ValidationAlgorithm {
+    HmacSha256,
+    HmacSha512,
+}
+
+/// Complete payload algorithm descriptor. Older records store `Aes256Gcm` and
+/// `ChaCha20Poly1305`; those serialized values are unchanged.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Algorithm {
     #[default]
     Aes256Gcm,
     ChaCha20Poly1305,
+    Aes128Gcm,
+    Aes192Gcm,
+    Aes128CbcHmacSha256,
+    Aes192CbcHmacSha256,
+    Aes256CbcHmacSha256,
+    Aes128CbcHmacSha512,
+    Aes192CbcHmacSha512,
+    Aes256CbcHmacSha512,
+    Custom(String),
+}
+
+impl Algorithm {
+    pub fn from_parts(encryption: EncryptionAlgorithm, validation: ValidationAlgorithm) -> Self {
+        use EncryptionAlgorithm as E;
+        use ValidationAlgorithm as V;
+        match (encryption, validation) {
+            (E::Aes128Cbc, V::HmacSha256) => Algorithm::Aes128CbcHmacSha256,
+            (E::Aes192Cbc, V::HmacSha256) => Algorithm::Aes192CbcHmacSha256,
+            (E::Aes256Cbc, V::HmacSha256) => Algorithm::Aes256CbcHmacSha256,
+            (E::Aes128Cbc, V::HmacSha512) => Algorithm::Aes128CbcHmacSha512,
+            (E::Aes192Cbc, V::HmacSha512) => Algorithm::Aes192CbcHmacSha512,
+            (E::Aes256Cbc, V::HmacSha512) => Algorithm::Aes256CbcHmacSha512,
+            (E::Aes128Gcm, _) => Algorithm::Aes128Gcm,
+            (E::Aes192Gcm, _) => Algorithm::Aes192Gcm,
+            (E::Aes256Gcm, _) => Algorithm::Aes256Gcm,
+            (E::ChaCha20Poly1305, _) => Algorithm::ChaCha20Poly1305,
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -56,7 +108,7 @@ struct Signed {
 }
 
 pub(crate) type IntegrityKey = Zeroizing<[u8; 32]>;
-type Fetched = (HashMap<KeyId, Key>, Vec<(KeyId, String)>);
+type Fetched = (HashMap<KeyId, Key>, Vec<(KeyId, String, u64)>);
 
 fn mac(key: &IntegrityKey, body: &str) -> Hmac<Sha256> {
     let mut m = <Hmac<Sha256> as KeyInit>::new_from_slice(&**key).expect("any length");
@@ -64,7 +116,7 @@ fn mac(key: &IntegrityKey, body: &str) -> Hmac<Sha256> {
     m
 }
 
-fn aad(id: &str, created: u64, activates: u64, expires: u64, alg: Algorithm, enc: &str) -> String {
+fn aad(id: &str, created: u64, activates: u64, expires: u64, alg: &Algorithm, enc: &str) -> String {
     format!("dp2|{id}|{created}|{activates}|{expires}|{alg:?}|{enc}")
 }
 
@@ -74,8 +126,10 @@ pub(crate) struct Key {
     pub activates: u64,
     pub expires: u64,
     pub algorithm: Algorithm,
+    pub encryptor: String,
     pub secret: Zeroizing<Vec<u8>>,
     pub revoked: Option<String>,
+    pub revoked_at: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -93,14 +147,38 @@ pub struct KeyInfo {
     pub activates: SystemTime,
     pub expires: SystemTime,
     pub algorithm: Algorithm,
+    /// Kind of the encryptor protecting this key's material at rest.
+    pub encryptor: String,
     pub status: KeyStatus,
     pub revocation_reason: Option<String>,
+    pub revoked_at: Option<SystemTime>,
+}
+
+/// Raw key material and metadata handed to escrow sinks before the key is persisted.
+pub struct EscrowedKey<'a> {
+    pub id: KeyId,
+    pub created: SystemTime,
+    pub activates: SystemTime,
+    pub expires: SystemTime,
+    pub algorithm: &'a Algorithm,
+    pub secret: &'a [u8],
+}
+
+/// Equivalent of `IKeyEscrowSink`. An error prevents key creation.
+pub trait KeyEscrowSink: Send + Sync {
+    fn store(&self, key: &EscrowedKey<'_>) -> Result<()>;
+}
+
+impl<T: KeyEscrowSink + ?Sized> KeyEscrowSink for Arc<T> {
+    fn store(&self, key: &EscrowedKey<'_>) -> Result<()> {
+        (**self).store(key)
+    }
 }
 
 struct State {
     keys: HashMap<KeyId, Arc<Key>>,
     /// Only grows: deleting a revocation record does not un-revoke in a running instance.
-    revoked: HashMap<KeyId, String>,
+    revoked: HashMap<KeyId, (String, u64)>,
     /// Last successful load.
     loaded: Instant,
     /// Last finished attempt, successful or not.
@@ -151,6 +229,8 @@ pub(crate) struct Ring {
     encryptors: Vec<Box<dyn KeyEncryptor>>,
     /// The first one signs new records; all of them may verify.
     integrity: Vec<IntegrityKey>,
+    escrow: Vec<Box<dyn KeyEscrowSink>>,
+    custom: HashMap<String, Arc<dyn AuthenticatedEncryptor>>,
     options: Options,
     pub clock: Clock,
     state: RwLock<State>,
@@ -158,6 +238,7 @@ pub(crate) struct Ring {
     loader: Mutex<()>,
     writer: Mutex<()>,
     rotation_failed: Mutex<Option<Instant>>,
+    revision: (Mutex<u64>, Condvar),
 }
 
 impl Ring {
@@ -165,6 +246,8 @@ impl Ring {
         repo: Box<dyn KeyRepository>,
         encryptors: Vec<Box<dyn KeyEncryptor>>,
         integrity: Vec<IntegrityKey>,
+        escrow: Vec<Box<dyn KeyEscrowSink>>,
+        custom: HashMap<String, Arc<dyn AuthenticatedEncryptor>>,
         options: Options,
         clock: Clock,
     ) -> Result<Self> {
@@ -181,15 +264,29 @@ impl Ring {
             repo,
             encryptors,
             integrity,
+            escrow,
+            custom,
             options,
             clock,
             state: state.into(),
             loader: Mutex::new(()),
             writer: Mutex::new(()),
             rotation_failed: Mutex::new(None),
+            revision: (Mutex::new(0), Condvar::new()),
         };
         ring.reload()?;
         Ok(ring)
+    }
+
+    pub fn custom_algorithm(&self, kind: &str) -> Option<Arc<dyn AuthenticatedEncryptor>> {
+        self.custom.get(kind).cloned()
+    }
+
+    fn bump(&self) {
+        let (lock, cv) = &self.revision;
+        let mut revision = lock.lock().unwrap();
+        *revision = revision.wrapping_add(1);
+        cv.notify_all();
     }
 
     pub fn now(&self) -> u64 {
@@ -233,7 +330,7 @@ impl Ring {
                 } => {
                     let bytes: KeyId = decode_id(&id)?;
                     let blob = B64.decode(&secret).map_err(|_| Error::Invalid)?;
-                    let aad = aad(&id, created, activates, expires, algorithm, &encryptor);
+                    let aad = aad(&id, created, activates, expires, &algorithm, &encryptor);
                     let secret = self
                         .encryptors
                         .iter()
@@ -246,13 +343,19 @@ impl Ring {
                         activates,
                         expires,
                         algorithm,
+                        encryptor,
                         secret,
                         revoked: None,
+                        revoked_at: None,
                     };
                     keys.insert(bytes, key);
                 }
-                Record::Revocation { key_id, reason, .. } => {
-                    revocations.push((decode_id(&key_id)?, reason));
+                Record::Revocation {
+                    key_id,
+                    revoked_at,
+                    reason,
+                } => {
+                    revocations.push((decode_id(&key_id)?, reason, revoked_at));
                 }
             }
         }
@@ -265,16 +368,47 @@ impl Ring {
         let mut state = self.state.write().unwrap();
         state.attempted = Instant::now();
         match fetched {
-            Ok((mut keys, revocations)) => {
-                state.revoked.extend(revocations);
-                for (id, reason) in &state.revoked {
-                    if let Some(k) = keys.get_mut(id) {
-                        k.revoked = Some(reason.clone());
+            Ok((fetched_keys, revocations)) => {
+                let was_broken = state.broken;
+                let mut revocations_changed = false;
+                for (id, reason, revoked_at) in revocations {
+                    if let std::collections::hash_map::Entry::Vacant(entry) =
+                        state.revoked.entry(id)
+                    {
+                        entry.insert((reason, revoked_at));
+                        revocations_changed = true;
                     }
                 }
-                state.keys = keys.into_iter().map(|(id, k)| (id, Arc::new(k))).collect();
+                let mut changes = state.keys.len() != fetched_keys.len();
+                let mut keys = HashMap::with_capacity(fetched_keys.len());
+                for (id, mut k) in fetched_keys {
+                    if let Some((reason, at)) = state.revoked.get(&id) {
+                        k.revoked = Some(reason.clone());
+                        k.revoked_at = Some(*at);
+                    }
+                    if let Some(old) = state.keys.get(&id) {
+                        if old.revoked != k.revoked
+                            || old.revoked_at != k.revoked_at
+                            || old.created != k.created
+                            || old.activates != k.activates
+                            || old.expires != k.expires
+                            || old.algorithm != k.algorithm
+                            || old.encryptor != k.encryptor
+                        {
+                            changes = true;
+                        }
+                    } else {
+                        changes = true;
+                    }
+                    keys.insert(id, Arc::new(k));
+                }
+                state.keys = keys;
                 state.loaded = state.attempted;
                 state.broken = false;
+                drop(state);
+                if changes || revocations_changed || was_broken {
+                    self.bump();
+                }
                 Ok(())
             }
             Err(e @ (Error::Io(_) | Error::Storage(_))) => {
@@ -438,10 +572,21 @@ impl Ring {
         let id_bytes: KeyId = crate::random();
         let id = B64.encode(id_bytes);
         let created = self.now();
-        let algorithm = self.options.algorithm;
+        let algorithm = self.options.algorithm.clone();
         let enc = &self.encryptors[0];
-        let aad = aad(&id, created, activates, expires, algorithm, enc.kind());
         let master = Zeroizing::new(crate::random::<32>());
+        for sink in &self.escrow {
+            let key = EscrowedKey {
+                id: id_bytes,
+                created: time(created),
+                activates: time(activates),
+                expires: time(expires),
+                algorithm: &algorithm,
+                secret: &master[..],
+            };
+            sink.store(&key)?;
+        }
+        let aad = aad(&id, created, activates, expires, &algorithm, enc.kind());
         let secret = B64.encode(enc.encrypt(&*master, aad.as_bytes())?);
         let name = format!("key-{id}");
         let record = Record::Key {
@@ -459,27 +604,35 @@ impl Ring {
         Ok(id_bytes)
     }
 
-    fn revoke(&self, id: &KeyId, reason: &str) -> Result<()> {
+    fn revoke(&self, id: &KeyId, reason: &str, revoked_at: u64) -> Result<()> {
         let key_id = B64.encode(id);
         let name = format!("revocation-{key_id}");
         let record = Record::Revocation {
             key_id,
-            revoked_at: self.now(),
+            revoked_at,
             reason: reason.into(),
         };
         self.write_record(&name, &record)?;
         warn!(key = %B64.encode(id), reason, "key revoked");
         // effective here at once, even if the next reload fails
         let mut state = self.state.write().unwrap();
-        state.revoked.insert(*id, reason.into());
+        state.revoked.insert(*id, (reason.into(), revoked_at));
         if let Some(old) = state.keys.get(id) {
             let revoked = Key {
+                id: old.id,
+                created: old.created,
+                activates: old.activates,
+                expires: old.expires,
+                algorithm: old.algorithm.clone(),
+                encryptor: old.encryptor.clone(),
                 secret: old.secret.clone(),
                 revoked: Some(reason.into()),
-                ..**old
+                revoked_at: Some(revoked_at),
             };
             state.keys.insert(*id, Arc::new(revoked));
         }
+        drop(state);
+        self.bump();
         Ok(())
     }
 }
@@ -495,6 +648,12 @@ fn time(secs: u64) -> SystemTime {
     UNIX_EPOCH + Duration::from_secs(secs)
 }
 
+fn secs(t: SystemTime) -> Result<u64> {
+    t.duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .map_err(|_| Error::Config("date before 1970"))
+}
+
 /// Equivalent of `IKeyManager`.
 #[derive(Clone)]
 pub struct KeyManager(pub(crate) Arc<Ring>);
@@ -503,6 +662,23 @@ impl KeyManager {
     /// Reloads now, e.g. after another instance revoked a key.
     pub fn refresh(&self) -> Result<()> {
         self.0.reload()
+    }
+
+    /// Monotonic local revision, increased whenever the key ring changes.
+    pub fn revision(&self) -> u64 {
+        *self.0.revision.0.lock().unwrap()
+    }
+
+    /// Waits until the revision differs from `since` or `timeout` passes.
+    /// Returns the current revision. Only local changes wake waiters; call
+    /// [`Self::refresh`] to pick up changes made by another instance.
+    pub fn wait_for_change(&self, since: u64, timeout: Duration) -> u64 {
+        let (lock, cv) = &self.0.revision;
+        let guard = lock.lock().unwrap();
+        let (guard, _) = cv
+            .wait_timeout_while(guard, timeout, |revision| *revision == since)
+            .unwrap();
+        *guard
     }
 
     pub fn keys(&self) -> Result<Vec<KeyInfo>> {
@@ -520,7 +696,8 @@ impl KeyManager {
                 created: time(k.created),
                 activates: time(k.activates),
                 expires: time(k.expires),
-                algorithm: k.algorithm,
+                algorithm: k.algorithm.clone(),
+                encryptor: k.encryptor.clone(),
                 status: if k.revoked.is_some() {
                     KeyStatus::Revoked
                 } else if now >= k.expires {
@@ -531,6 +708,7 @@ impl KeyManager {
                     KeyStatus::Active
                 },
                 revocation_reason: k.revoked.clone(),
+                revoked_at: k.revoked_at.map(time),
             })
             .collect();
         out.sort_by_key(|k| (k.created, k.id));
@@ -538,11 +716,6 @@ impl KeyManager {
     }
 
     pub fn create_key(&self, activates: SystemTime, expires: SystemTime) -> Result<KeyId> {
-        let secs = |t: SystemTime| {
-            t.duration_since(UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .map_err(|_| Error::Config("date before 1970"))
-        };
         let (a, e) = (secs(activates)?, secs(expires)?);
         if e <= a {
             return Err(Error::Config("key must expire after it activates"));
@@ -557,7 +730,8 @@ impl KeyManager {
         if !self.0.state.read().unwrap().keys.contains_key(&id) {
             return Err(Error::UnknownKey);
         }
-        self.0.revoke(&id, reason)?;
+        let now = self.0.now();
+        self.0.revoke(&id, reason, now)?;
         self.0.reload()
     }
 
@@ -566,8 +740,30 @@ impl KeyManager {
         let _guard = self.0.writer.lock().unwrap();
         self.0.reload()?;
         let ids: Vec<KeyId> = self.0.state.read().unwrap().keys.keys().copied().collect();
+        let now = self.0.now();
         for id in ids {
-            self.0.revoke(&id, reason)?;
+            self.0.revoke(&id, reason, now)?;
+        }
+        self.0.reload()
+    }
+
+    /// Revokes keys created strictly before `revocation_date`.
+    pub fn revoke_all_before(&self, revocation_date: SystemTime, reason: &str) -> Result<()> {
+        let at = secs(revocation_date)?;
+        let _guard = self.0.writer.lock().unwrap();
+        self.0.reload()?;
+        let ids: Vec<KeyId> = self
+            .0
+            .state
+            .read()
+            .unwrap()
+            .keys
+            .values()
+            .filter(|k| k.created < at)
+            .map(|k| k.id)
+            .collect();
+        for id in ids {
+            self.0.revoke(&id, reason, at)?;
         }
         self.0.reload()
     }

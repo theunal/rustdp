@@ -1,3 +1,4 @@
+pub mod crypto;
 pub mod encryptor;
 mod error;
 mod keys;
@@ -5,12 +6,17 @@ mod protector;
 pub mod repository;
 pub mod web;
 
+pub use crypto::AuthenticatedEncryptor;
 pub use error::{Error, Result};
-pub use keys::{Algorithm, KeyId, KeyInfo, KeyManager, KeyStatus};
+pub use keys::{
+    Algorithm, EncryptionAlgorithm, EscrowedKey, KeyEscrowSink, KeyId, KeyInfo, KeyManager,
+    KeyStatus, ValidationAlgorithm,
+};
 pub use protector::{
     DataProtectionBuilder, DataProtectionProvider, DataProtector, TimeLimitedDataProtector,
     Unprotected,
 };
+pub use web::{CookieOptions, SameSite};
 
 pub(crate) fn random<const N: usize>() -> [u8; N] {
     let mut b = [0u8; N];
@@ -18,6 +24,8 @@ pub(crate) fn random<const N: usize>() -> [u8; N] {
     b
 }
 
+#[cfg(test)]
+mod feature_tests;
 #[cfg(test)]
 mod hardening_tests;
 #[cfg(test)]

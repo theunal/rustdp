@@ -23,5 +23,4 @@
 .vscode/
 *.swp
 *.swo
-tests/
 Cargo.lock

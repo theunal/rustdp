@@ -1,22 +1,19 @@
 use std::{
+    collections::HashMap,
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use aes_gcm::{
-    Aes256Gcm,
-    aead::{Aead, KeyInit, Payload},
-};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
-use chacha20poly1305::ChaCha20Poly1305;
 use hkdf::Hkdf;
 use sha2::Sha256;
 use zeroize::Zeroizing;
 
 use crate::{
-    Algorithm, Error, KeyManager, Result,
+    Algorithm, EncryptionAlgorithm, Error, KeyManager, Result, ValidationAlgorithm,
+    crypto::{self, AuthenticatedEncryptor, subkey_len},
     encryptor::{KekEncryptor, KeyEncryptor},
-    keys::{Clock, DAY, Key, KeyId, Options, Ring, system_clock},
+    keys::{Clock, DAY, Key, KeyEscrowSink, KeyId, Options, Ring, system_clock},
     repository::{FileRepository, KeyRepository, MemoryRepository},
 };
 
@@ -28,6 +25,8 @@ const TIME_LIMITED: u8 = 1;
 pub struct DataProtectionBuilder {
     repo: Box<dyn KeyRepository>,
     encryptors: Vec<Box<dyn KeyEncryptor>>,
+    escrow: Vec<Box<dyn KeyEscrowSink>>,
+    custom: HashMap<String, Arc<dyn AuthenticatedEncryptor>>,
     options: Options,
     app: String,
     integrity: Vec<Zeroizing<[u8; 32]>>,
@@ -48,6 +47,27 @@ impl DataProtectionBuilder {
     /// Applies to newly created keys; old keys keep their own algorithm.
     pub fn algorithm(mut self, algorithm: Algorithm) -> Self {
         self.options.algorithm = algorithm;
+        self
+    }
+    /// Selects encryption and, for CBC modes, validation for newly created keys.
+    pub fn cryptographic_algorithms(
+        mut self,
+        encryption: EncryptionAlgorithm,
+        validation: ValidationAlgorithm,
+    ) -> Self {
+        self.options.algorithm = Algorithm::from_parts(encryption, validation);
+        self
+    }
+    /// Registers a custom payload encryptor. Select it for new keys with
+    /// `.algorithm(Algorithm::Custom(kind.into()))`.
+    pub fn custom_algorithm(mut self, encryptor: impl AuthenticatedEncryptor + 'static) -> Self {
+        self.custom
+            .insert(encryptor.kind().to_owned(), Arc::new(encryptor));
+        self
+    }
+    /// Receives raw key material before a new key is persisted.
+    pub fn add_escrow_sink(mut self, sink: impl KeyEscrowSink + 'static) -> Self {
+        self.escrow.push(Box::new(sink));
         self
     }
     pub fn disable_automatic_key_generation(mut self) -> Self {
@@ -94,6 +114,14 @@ impl DataProtectionBuilder {
                 "key lifetime must be between 7 days and 100 years",
             ));
         }
+        if self.custom.keys().any(|kind| kind.is_empty()) {
+            return Err(Error::Config("custom algorithm kind cannot be empty"));
+        }
+        if let Algorithm::Custom(kind) = &self.options.algorithm
+            && !self.custom.contains_key(kind)
+        {
+            return Err(Error::Config("custom algorithm is not registered"));
+        }
         let mut integrity = self.integrity;
         if integrity.is_empty() && self.encryptors[0].integrity_key().is_none() {
             return Err(Error::Config(
@@ -105,6 +133,8 @@ impl DataProtectionBuilder {
             self.repo,
             self.encryptors,
             integrity,
+            self.escrow,
+            self.custom,
             self.options,
             self.clock,
         )?;
@@ -130,6 +160,8 @@ impl DataProtectionProvider {
         DataProtectionBuilder {
             repo: Box::new(repo),
             encryptors: vec![Box::new(encryptor)],
+            escrow: Vec::new(),
+            custom: HashMap::new(),
             options: Options::default(),
             app: String::new(),
             integrity: Vec::new(),
@@ -181,22 +213,6 @@ pub struct DataProtector {
     purposes: Vec<String>,
 }
 
-fn seal<C: Aead + KeyInit>(key: &[u8], nonce: &[u8], msg: &[u8], aad: &[u8]) -> Result<Vec<u8>> {
-    let nonce = aes_gcm::aead::Nonce::<C>::try_from(nonce).map_err(|_| Error::Invalid)?;
-    C::new_from_slice(key)
-        .map_err(|_| Error::Invalid)?
-        .encrypt(&nonce, Payload { msg, aad })
-        .map_err(|_| Error::Invalid)
-}
-
-fn open<C: Aead + KeyInit>(key: &[u8], nonce: &[u8], msg: &[u8], aad: &[u8]) -> Result<Vec<u8>> {
-    let nonce = aes_gcm::aead::Nonce::<C>::try_from(nonce).map_err(|_| Error::Invalid)?;
-    C::new_from_slice(key)
-        .map_err(|_| Error::Invalid)?
-        .decrypt(&nonce, Payload { msg, aad })
-        .map_err(|_| Error::Invalid)
-}
-
 impl DataProtector {
     pub fn create_protector(&self, sub: &str) -> Self {
         let mut p = self.clone();
@@ -210,16 +226,16 @@ impl DataProtector {
 
     /// Per payload key. Length prefixes keep ["ab","c"] and ["a","bc"] different;
     /// `kind` keeps time-limited payloads out of reach of any purpose string.
-    fn derive(&self, key: &Key, salt: &[u8], kind: u8) -> Result<Zeroizing<[u8; 32]>> {
+    fn derive(&self, key: &Key, salt: &[u8], kind: u8) -> Result<Zeroizing<Vec<u8>>> {
         let mut info = MAGIC.to_vec();
         info.push(kind);
         for part in std::iter::once(&*self.app).chain(self.purposes.iter().map(String::as_str)) {
             info.extend((part.len() as u64).to_be_bytes());
             info.extend(part.as_bytes());
         }
-        let mut out = Zeroizing::new([0u8; 32]);
+        let mut out = Zeroizing::new(vec![0u8; subkey_len(&key.algorithm)]);
         Hkdf::<Sha256>::new(Some(salt), &key.secret)
-            .expand(&info, &mut *out)
+            .expand(&info, &mut out[..])
             .map_err(|_| Error::Invalid)?;
         Ok(out)
     }
@@ -234,11 +250,19 @@ impl DataProtector {
         out.extend(salt);
         out.extend(nonce);
         let sub = self.derive(&key, &salt, kind)?;
-        let ct = match key.algorithm {
-            Algorithm::Aes256Gcm => seal::<Aes256Gcm>(&*sub, &nonce, plaintext, &out),
-            Algorithm::ChaCha20Poly1305 => seal::<ChaCha20Poly1305>(&*sub, &nonce, plaintext, &out),
-        }?;
-        out.extend(ct);
+        let custom = match &key.algorithm {
+            Algorithm::Custom(kind) => self.ring.custom_algorithm(kind),
+            _ => None,
+        };
+        let body = crypto::seal(
+            &key.algorithm,
+            custom.as_deref(),
+            &sub,
+            &nonce,
+            plaintext,
+            &out,
+        )?;
+        out.extend(body);
         Ok(out)
     }
 
@@ -248,7 +272,7 @@ impl DataProtector {
         kind: u8,
         ignore_revocation: bool,
     ) -> Result<(Vec<u8>, Arc<Key>)> {
-        if data.len() < HEADER + 16 || data[..4] != MAGIC {
+        if data.len() <= HEADER || data[..4] != MAGIC {
             return Err(Error::Invalid);
         }
         let id: KeyId = data[4..20].try_into().map_err(|_| Error::Invalid)?;
@@ -257,12 +281,13 @@ impl DataProtector {
             return Err(Error::Revoked);
         }
         let sub = self.derive(&key, &data[20..52], kind)?;
-        let (aad, ct) = data.split_at(HEADER);
+        let (aad, body) = data.split_at(HEADER);
         let nonce = &data[52..HEADER];
-        let plain = match key.algorithm {
-            Algorithm::Aes256Gcm => open::<Aes256Gcm>(&*sub, nonce, ct, aad),
-            Algorithm::ChaCha20Poly1305 => open::<ChaCha20Poly1305>(&*sub, nonce, ct, aad),
-        }?;
+        let custom = match &key.algorithm {
+            Algorithm::Custom(kind) => self.ring.custom_algorithm(kind),
+            _ => None,
+        };
+        let plain = crypto::open(&key.algorithm, custom.as_deref(), &sub, nonce, body, aad)?;
         Ok((plain, key))
     }
 

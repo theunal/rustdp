@@ -45,6 +45,17 @@ jobs:
           --health-interval 5s
           --health-timeout 3s
           --health-retries 5
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -61,12 +72,13 @@ jobs:
         run: cargo fmt --all --check
 
       - name: Run clippy
-        run: cargo clippy --all-targets --features sqlite,redis,certificate -- -D warnings
+        run: cargo clippy --all-targets --features sqlite,redis,certificate,postgres,dpapi,dpapi-ng -- -D warnings
 
       - name: Run tests
         env:
           DP_REDIS_URL: redis://127.0.0.1:6379
-        run: cargo test --features sqlite,redis,certificate
+          DP_POSTGRES_URL: postgres://postgres:postgres@127.0.0.1:5432/postgres
+        run: cargo test --features sqlite,redis,certificate,postgres,dpapi,dpapi-ng
 
   msrv:
     name: Check MSRV (1.100.1)
@@ -82,7 +94,7 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Check
-        run: cargo check --all-targets --features sqlite,redis,certificate
+        run: cargo check --all-targets --features sqlite,redis,certificate,postgres,dpapi,dpapi-ng
 
   verify-release:
     name: Verify release

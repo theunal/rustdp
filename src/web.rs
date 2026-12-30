@@ -9,16 +9,92 @@ use crate::{DataProtectionProvider, DataProtector, Error, Result, TimeLimitedDat
 
 const CHUNK: usize = 3800;
 const MAX_CHUNKS: usize = 16;
-const ATTRS: &str = "Path=/; HttpOnly; Secure; SameSite=Lax";
+
+/// `SameSite` cookie attribute.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SameSite {
+    Strict,
+    #[default]
+    Lax,
+    None,
+}
+
+impl SameSite {
+    fn as_str(self) -> &'static str {
+        match self {
+            SameSite::Strict => "Strict",
+            SameSite::Lax => "Lax",
+            SameSite::None => "None",
+        }
+    }
+}
+
+/// Cookie attributes. Defaults match the historical fixed values.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CookieOptions {
+    pub path: String,
+    pub domain: Option<String>,
+    pub secure: bool,
+    pub http_only: bool,
+    pub same_site: SameSite,
+    /// Overrides the `Max-Age` header; the protector expiry still uses the TTL argument.
+    pub max_age: Option<Duration>,
+}
+
+impl Default for CookieOptions {
+    fn default() -> Self {
+        Self {
+            path: "/".into(),
+            domain: None,
+            secure: true,
+            http_only: true,
+            same_site: SameSite::Lax,
+            max_age: None,
+        }
+    }
+}
+
+impl CookieOptions {
+    fn validate(&self) -> Result<()> {
+        if self.path.is_empty()
+            || !self.path.starts_with('/')
+            || !self
+                .path
+                .bytes()
+                .all(|b| b.is_ascii_graphic() && b != b';' && b != b',')
+        {
+            return Err(Error::Config("invalid cookie path"));
+        }
+        if let Some(domain) = &self.domain
+            && (domain.is_empty()
+                || !domain
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+                || !domain.bytes().any(|b| b.is_ascii_alphanumeric()))
+        {
+            return Err(Error::Config("invalid cookie domain"));
+        }
+        Ok(())
+    }
+}
 
 /// Encrypted, expiring cookie. Large values are split into several cookies.
 pub struct ProtectedCookie {
     name: String,
+    options: CookieOptions,
     protector: TimeLimitedDataProtector,
 }
 
 impl ProtectedCookie {
     pub fn new(provider: &DataProtectionProvider, name: &str) -> Result<Self> {
+        Self::with_options(provider, name, CookieOptions::default())
+    }
+
+    pub fn with_options(
+        provider: &DataProtectionProvider,
+        name: &str,
+        options: CookieOptions,
+    ) -> Result<Self> {
         if name.is_empty()
             || name.len() > 64
             || !name
@@ -27,22 +103,42 @@ impl ProtectedCookie {
         {
             return Err(Error::Config("invalid cookie name"));
         }
+        options.validate()?;
         let protector = provider
             .create_protector("dp.cookie")
             .create_protector(name)
             .to_time_limited();
         Ok(Self {
             name: name.into(),
+            options,
             protector,
         })
+    }
+
+    fn attributes(&self, max_age: u64) -> String {
+        let mut s = format!("; Max-Age={max_age}; Path={}", self.options.path);
+        if self.options.http_only {
+            s.push_str("; HttpOnly");
+        }
+        if self.options.secure {
+            s.push_str("; Secure");
+        }
+        s.push_str("; SameSite=");
+        s.push_str(self.options.same_site.as_str());
+        if let Some(domain) = &self.options.domain {
+            s.push_str("; Domain=");
+            s.push_str(domain);
+        }
+        s
     }
 
     /// Values for one or more `Set-Cookie` headers.
     pub fn set_cookie(&self, value: &str, ttl: Duration) -> Result<Vec<String>> {
         let token = self.protector.protect_str(value, ttl)?;
         let n = &self.name;
-        let line =
-            |name: String, v: &str| format!("{name}={v}; Max-Age={}; {ATTRS}", ttl.as_secs());
+        let max_age = self.options.max_age.map_or(ttl.as_secs(), |d| d.as_secs());
+        let attrs = self.attributes(max_age);
+        let line = |name: String, v: &str| format!("{name}={v}{attrs}");
         if token.len() <= CHUNK {
             return Ok(vec![line(n.clone(), &token)]);
         }
@@ -100,10 +196,8 @@ impl ProtectedCookie {
                 })
                 .map(|(k, _)| k.to_owned()),
         );
-        names
-            .iter()
-            .map(|n| format!("{n}=; Max-Age=0; {ATTRS}"))
-            .collect()
+        let attrs = self.attributes(0);
+        names.iter().map(|n| format!("{n}={attrs}")).collect()
     }
 }
 

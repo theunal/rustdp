@@ -69,7 +69,7 @@ impl KeyEncryptor for KekEncryptor {
     }
 }
 
-/// RSA-OAEP-SHA256 with an X.509 certificate (PEM) and its PKCS#8 private key.
+/// RSA-OAEP-SHA256 with an X.509 certificate (PEM or PKCS#12) and its private key.
 /// Certificate validity dates and trust chain are NOT checked.
 #[cfg(feature = "certificate")]
 pub struct CertificateEncryptor {
@@ -99,6 +99,53 @@ impl CertificateEncryptor {
             return Err(fail("private key does not match certificate"));
         }
         Ok(Self { public, private })
+    }
+
+    pub fn from_pem_file(
+        certificate: impl AsRef<Path>,
+        private_key: impl AsRef<Path>,
+    ) -> Result<Self> {
+        let cert = std::fs::read_to_string(certificate)?;
+        let key = std::fs::read_to_string(private_key)?;
+        Self::from_pem(&cert, &key)
+    }
+
+    fn from_der_parts(certificate_der: &[u8], private_key_der: &[u8]) -> Result<Self> {
+        use rsa::pkcs8::{DecodePrivateKey, DecodePublicKey};
+        use x509_cert::der::{Decode, Encode};
+        let cert = x509_cert::Certificate::from_der(certificate_der).map_err(fail)?;
+        let spki = cert
+            .tbs_certificate()
+            .subject_public_key_info()
+            .to_der()
+            .map_err(fail)?;
+        let public = rsa::PublicKey::from_public_key_der(&spki).map_err(fail)?;
+        let private = rsa::PrivateKey::from_pkcs8_der(private_key_der).map_err(fail)?;
+        if private.to_public_key() != public {
+            return Err(fail("private key does not match certificate"));
+        }
+        Ok(Self { public, private })
+    }
+
+    /// Loads a certificate and private key from a PKCS#12/PFX archive.
+    /// Certificate validity dates and trust chain are NOT checked.
+    pub fn from_pkcs12(bytes: &[u8], password: &str) -> Result<Self> {
+        use p12_keystore::{KeyStore, Pkcs12ImportPolicy};
+        let store =
+            KeyStore::from_pkcs12(bytes, password, Pkcs12ImportPolicy::Strict).map_err(fail)?;
+        let (_, chain) = store
+            .private_key_chain()
+            .ok_or_else(|| fail("PKCS#12 archive has no private key/certificate pair"))?;
+        let cert = chain
+            .certs()
+            .first()
+            .ok_or_else(|| fail("PKCS#12 archive has no certificate"))?;
+        Self::from_der_parts(cert.as_der(), chain.key().as_der())
+    }
+
+    pub fn from_pkcs12_file(path: impl AsRef<Path>, password: &str) -> Result<Self> {
+        let bytes = std::fs::read(path)?;
+        Self::from_pkcs12(&bytes, password)
     }
 
     fn padding(aad: &[u8]) -> rsa::Oaep<rsa::sha2::Sha256> {
@@ -198,5 +245,118 @@ impl KeyEncryptor for DpapiEncryptor {
     }
     fn decrypt(&self, blob: &[u8], aad: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
         self.run(blob, aad, false)
+    }
+}
+
+/// Windows CNG DPAPI-NG. `descriptor` is an SDDL-style protection descriptor such as
+/// `LOCAL=user`, `LOCAL=machine`, or `SID=...`. AAD is stored with the blob and checked
+/// on decrypt.
+#[cfg(all(windows, feature = "dpapi-ng"))]
+pub struct DpapiNgEncryptor {
+    pub descriptor: String,
+}
+
+#[cfg(all(windows, feature = "dpapi-ng"))]
+impl DpapiNgEncryptor {
+    pub fn new(descriptor: impl Into<String>) -> Self {
+        Self {
+            descriptor: descriptor.into(),
+        }
+    }
+
+    fn run(&self, payload: &[u8], protect: bool) -> Result<Zeroizing<Vec<u8>>> {
+        use windows_sys::Win32::{
+            Foundation::LocalFree,
+            Security::{
+                Cryptography::{
+                    NCRYPT_SILENT_FLAG, NCryptCloseProtectionDescriptor,
+                    NCryptCreateProtectionDescriptor, NCryptProtectSecret, NCryptUnprotectSecret,
+                },
+                NCRYPT_DESCRIPTOR_HANDLE,
+            },
+        };
+        fn check(hr: i32, what: &str) -> Result<()> {
+            if hr < 0 {
+                Err(fail(format!("{what} failed: 0x{:08x}", hr as u32)))
+            } else {
+                Ok(())
+            }
+        }
+        let mut data_ptr: *mut u8 = std::ptr::null_mut();
+        let mut data_len: u32 = 0;
+        let mut descriptor: NCRYPT_DESCRIPTOR_HANDLE = std::ptr::null_mut();
+        // SAFETY: all pointers are valid for the duration of the call; output buffers
+        // are copied, wiped and freed exactly once.
+        unsafe {
+            if protect {
+                let w: Vec<u16> = self
+                    .descriptor
+                    .encode_utf16()
+                    .chain(std::iter::once(0))
+                    .collect();
+                check(
+                    NCryptCreateProtectionDescriptor(w.as_ptr(), 0, &mut descriptor),
+                    "NCryptCreateProtectionDescriptor",
+                )?;
+                let hr = NCryptProtectSecret(
+                    descriptor,
+                    NCRYPT_SILENT_FLAG,
+                    payload.as_ptr(),
+                    payload.len() as u32,
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                    &mut data_ptr,
+                    &mut data_len,
+                );
+                NCryptCloseProtectionDescriptor(descriptor);
+                check(hr, "NCryptProtectSecret")?;
+            } else {
+                let hr = NCryptUnprotectSecret(
+                    &mut descriptor,
+                    NCRYPT_SILENT_FLAG,
+                    payload.as_ptr(),
+                    payload.len() as u32,
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                    &mut data_ptr,
+                    &mut data_len,
+                );
+                if !descriptor.is_null() {
+                    NCryptCloseProtectionDescriptor(descriptor);
+                }
+                check(hr, "NCryptUnprotectSecret")?;
+            }
+            let slice = std::slice::from_raw_parts_mut(data_ptr, data_len as usize);
+            let out = Zeroizing::new(slice.to_vec());
+            zeroize::Zeroize::zeroize(slice);
+            LocalFree(data_ptr.cast());
+            Ok(out)
+        }
+    }
+}
+
+#[cfg(all(windows, feature = "dpapi-ng"))]
+impl KeyEncryptor for DpapiNgEncryptor {
+    fn kind(&self) -> &str {
+        "dpapi-ng"
+    }
+    fn encrypt(&self, key: &[u8], aad: &[u8]) -> Result<Vec<u8>> {
+        if aad.len() > u32::MAX as usize {
+            return Err(fail("aad too long"));
+        }
+        let mut payload = Vec::with_capacity(4 + aad.len() + key.len());
+        payload.extend((aad.len() as u32).to_le_bytes());
+        payload.extend_from_slice(aad);
+        payload.extend_from_slice(key);
+        Ok(self.run(&payload, true)?.to_vec())
+    }
+    fn decrypt(&self, blob: &[u8], aad: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+        let plain = self.run(blob, false)?;
+        let (len, rest) = plain.split_first_chunk::<4>().ok_or(Error::Invalid)?;
+        let len = u32::from_le_bytes(*len) as usize;
+        if rest.len() < len || &rest[..len] != aad {
+            return Err(fail("aad mismatch"));
+        }
+        Ok(Zeroizing::new(rest[len..].to_vec()))
     }
 }

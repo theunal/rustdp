@@ -11,7 +11,7 @@ fn bench(c: &mut Criterion) {
             MemoryRepository::default(),
             KekEncryptor::new([1; 32]),
         )
-        .algorithm(alg)
+        .algorithm(alg.clone())
         .build()
         .unwrap()
         .create_protector("bench");

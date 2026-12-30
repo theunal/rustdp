@@ -1,0 +1,675 @@
+use std::{
+    path::PathBuf,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering::SeqCst},
+    },
+    thread,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use crate::{
+    crypto::AuthenticatedEncryptor,
+    encryptor::{KekEncryptor, KeyEncryptor},
+    repository::*,
+    web::*,
+    *,
+};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
+use hmac::{Hmac, KeyInit as HmacKeyInit, Mac};
+use sha2::Sha256;
+
+const DAY: Duration = Duration::from_secs(86_400);
+
+fn dir() -> PathBuf {
+    std::env::temp_dir().join(format!("dp-feature-{:x}", u128::from_le_bytes(random())))
+}
+
+#[test]
+fn all_builtin_algorithms_roundtrip_and_fail_closed() {
+    use Algorithm as A;
+    use EncryptionAlgorithm as E;
+    use ValidationAlgorithm as V;
+    let suites = [
+        (E::Aes128Gcm, V::HmacSha256, A::Aes128Gcm),
+        (E::Aes192Gcm, V::HmacSha256, A::Aes192Gcm),
+        (E::Aes256Gcm, V::HmacSha256, A::Aes256Gcm),
+        (E::ChaCha20Poly1305, V::HmacSha512, A::ChaCha20Poly1305),
+        (E::Aes128Cbc, V::HmacSha256, A::Aes128CbcHmacSha256),
+        (E::Aes192Cbc, V::HmacSha256, A::Aes192CbcHmacSha256),
+        (E::Aes256Cbc, V::HmacSha256, A::Aes256CbcHmacSha256),
+        (E::Aes128Cbc, V::HmacSha512, A::Aes128CbcHmacSha512),
+        (E::Aes192Cbc, V::HmacSha512, A::Aes192CbcHmacSha512),
+        (E::Aes256Cbc, V::HmacSha512, A::Aes256CbcHmacSha512),
+    ];
+    for (enc, val, expected) in suites {
+        let p = DataProtectionProvider::builder(
+            MemoryRepository::default(),
+            KekEncryptor::new([41; 32]),
+        )
+        .cryptographic_algorithms(enc, val)
+        .build()
+        .unwrap();
+        let s = p.create_protector("p");
+        let payload = b"payload-1234567890";
+        let token = s.protect(payload).unwrap();
+        assert_eq!(s.unprotect(&token).unwrap(), payload, "{expected:?}");
+        assert!(p.create_protector("q").unprotect(&token).is_err());
+        let info = p.key_manager().keys().unwrap();
+        assert_eq!(info[0].algorithm, expected);
+        assert_eq!(info[0].encryptor, "kek");
+
+        for i in [0, 4, 20, 52, 64, 70, token.len() / 2, token.len() - 1] {
+            let mut bad = token.clone();
+            bad[i] ^= 1;
+            assert!(s.unprotect(&bad).is_err(), "{expected:?} byte {i}");
+        }
+        for cut in [0, 3, 63, 64, 65, token.len() - 1] {
+            assert!(
+                s.unprotect(&token[..cut]).is_err(),
+                "{expected:?} cut {cut}"
+            );
+        }
+
+        let empty = s.protect(b"").unwrap();
+        assert_eq!(s.unprotect(&empty).unwrap(), b"");
+    }
+
+    // Old serialized algorithm names and the default stay unchanged.
+    assert_eq!(
+        serde_json::to_string(&Algorithm::Aes256Gcm).unwrap(),
+        "\"Aes256Gcm\""
+    );
+    assert_eq!(
+        serde_json::to_string(&Algorithm::ChaCha20Poly1305).unwrap(),
+        "\"ChaCha20Poly1305\""
+    );
+    assert_eq!(Algorithm::default(), Algorithm::Aes256Gcm);
+}
+
+struct XorHmac;
+
+fn xor_stream(key: &[u8], nonce: &[u8], data: &[u8]) -> Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(data.len());
+    let mut counter = 0u64;
+    while out.len() < data.len() {
+        let mut m =
+            <Hmac<Sha256> as HmacKeyInit>::new_from_slice(key).map_err(|_| Error::Invalid)?;
+        m.update(b"stream");
+        m.update(nonce);
+        m.update(&counter.to_be_bytes());
+        for b in m.finalize().into_bytes() {
+            if out.len() < data.len() {
+                let i = out.len();
+                out.push(data[i] ^ b);
+            }
+        }
+        counter += 1;
+    }
+    Ok(out)
+}
+
+impl AuthenticatedEncryptor for XorHmac {
+    fn kind(&self) -> &str {
+        "xor-hmac"
+    }
+    fn seal(&self, key: &[u8], nonce: &[u8], plaintext: &[u8], aad: &[u8]) -> Result<Vec<u8>> {
+        let mut body = xor_stream(key, nonce, plaintext)?;
+        let mut m =
+            <Hmac<Sha256> as HmacKeyInit>::new_from_slice(key).map_err(|_| Error::Invalid)?;
+        m.update(aad);
+        m.update(nonce);
+        m.update(&body);
+        body.extend_from_slice(&m.finalize().into_bytes());
+        Ok(body)
+    }
+    fn open(&self, key: &[u8], nonce: &[u8], ciphertext: &[u8], aad: &[u8]) -> Result<Vec<u8>> {
+        if ciphertext.len() < 32 {
+            return Err(Error::Invalid);
+        }
+        let (ct, tag) = ciphertext.split_at(ciphertext.len() - 32);
+        let mut m =
+            <Hmac<Sha256> as HmacKeyInit>::new_from_slice(key).map_err(|_| Error::Invalid)?;
+        m.update(aad);
+        m.update(nonce);
+        m.update(ct);
+        m.verify_slice(tag).map_err(|_| Error::Invalid)?;
+        xor_stream(key, nonce, ct)
+    }
+}
+
+struct EmptyKind;
+
+impl AuthenticatedEncryptor for EmptyKind {
+    fn kind(&self) -> &str {
+        ""
+    }
+    fn seal(&self, _: &[u8], _: &[u8], _: &[u8], _: &[u8]) -> Result<Vec<u8>> {
+        Err(Error::Invalid)
+    }
+    fn open(&self, _: &[u8], _: &[u8], _: &[u8], _: &[u8]) -> Result<Vec<u8>> {
+        Err(Error::Invalid)
+    }
+}
+
+#[test]
+fn custom_payload_algorithm_and_fail_closed() {
+    let repo = Arc::new(MemoryRepository::default());
+    let kek = KekEncryptor::new([31; 32]);
+    let p = DataProtectionProvider::builder(repo.clone(), kek)
+        .custom_algorithm(XorHmac)
+        .algorithm(Algorithm::Custom("xor-hmac".into()))
+        .build()
+        .unwrap();
+    let s = p.create_protector("p");
+    let payload = b"custom payload of arbitrary length";
+    let token = s.protect(payload).unwrap();
+    assert_eq!(s.unprotect(&token).unwrap(), payload);
+    assert!(p.create_protector("other").unprotect(&token).is_err());
+
+    let mut bad = token.clone();
+    let last = bad.len() - 1;
+    bad[last] ^= 1;
+    assert!(s.unprotect(&bad).is_err());
+    assert!(s.unprotect(&token[..token.len() - 1]).is_err());
+    assert_eq!(
+        p.key_manager().keys().unwrap()[0].algorithm,
+        Algorithm::Custom("xor-hmac".into())
+    );
+
+    // Restart with the custom algorithm registered: old payload still opens.
+    let p2 = DataProtectionProvider::builder(repo.clone(), KekEncryptor::new([31; 32]))
+        .custom_algorithm(XorHmac)
+        .build()
+        .unwrap();
+    assert_eq!(p2.create_protector("p").unprotect(&token).unwrap(), payload);
+
+    // Restart without it: fail closed instead of trying something else.
+    let p3 = DataProtectionProvider::builder(repo.clone(), KekEncryptor::new([31; 32]))
+        .build()
+        .unwrap();
+    assert!(p3.create_protector("p").unprotect(&token).is_err());
+
+    let missing =
+        DataProtectionProvider::builder(MemoryRepository::default(), KekEncryptor::new([31; 32]))
+            .algorithm(Algorithm::Custom("missing".into()))
+            .build();
+    assert!(matches!(missing, Err(Error::Config(_))));
+
+    let empty =
+        DataProtectionProvider::builder(MemoryRepository::default(), KekEncryptor::new([31; 32]))
+            .custom_algorithm(EmptyKind)
+            .build();
+    assert!(matches!(empty, Err(Error::Config(_))));
+}
+
+#[derive(Clone, Debug)]
+struct SeenKey {
+    id: KeyId,
+    created: SystemTime,
+    activates: SystemTime,
+    expires: SystemTime,
+    algorithm: Algorithm,
+    secret: Vec<u8>,
+}
+
+#[derive(Default)]
+struct RecordingSink {
+    seen: Mutex<Vec<SeenKey>>,
+}
+
+impl KeyEscrowSink for RecordingSink {
+    fn store(&self, key: &EscrowedKey<'_>) -> Result<()> {
+        self.seen.lock().unwrap().push(SeenKey {
+            id: key.id,
+            created: key.created,
+            activates: key.activates,
+            expires: key.expires,
+            algorithm: key.algorithm.clone(),
+            secret: key.secret.to_vec(),
+        });
+        Ok(())
+    }
+}
+
+struct FailingSink;
+
+impl KeyEscrowSink for FailingSink {
+    fn store(&self, _: &EscrowedKey<'_>) -> Result<()> {
+        Err(Error::Storage("escrow denied".into()))
+    }
+}
+
+#[test]
+fn escrow_sinks_receive_raw_key_and_fail_closed() {
+    let repo = Arc::new(MemoryRepository::default());
+    let one = Arc::new(RecordingSink::default());
+    let two = Arc::new(RecordingSink::default());
+    let kek = [21u8; 32];
+    let p = DataProtectionProvider::builder(repo.clone(), KekEncryptor::new(kek))
+        .add_escrow_sink(one.clone())
+        .add_escrow_sink(two.clone())
+        .disable_automatic_key_generation()
+        .build()
+        .unwrap();
+    let km = p.key_manager();
+    let now = SystemTime::now();
+    let trunc = |t: SystemTime| {
+        UNIX_EPOCH + Duration::from_secs(t.duration_since(UNIX_EPOCH).unwrap().as_secs())
+    };
+    let activates = trunc(now + Duration::from_secs(1));
+    let expires = activates + DAY * 30;
+    let id = km.create_key(activates, expires).unwrap();
+
+    let seen = one.seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(two.seen.lock().unwrap().len(), 1);
+    assert_eq!(seen[0].id, id);
+    assert!(seen[0].created <= activates);
+    assert_eq!(seen[0].activates, activates);
+    assert_eq!(seen[0].expires, expires);
+    assert_eq!(seen[0].algorithm, Algorithm::Aes256Gcm);
+    assert_eq!(seen[0].secret.len(), 32);
+
+    // The escrowed secret is exactly the master key encrypted inside the stored record.
+    let raw_records = repo.load().unwrap();
+    assert_eq!(raw_records.len(), 1);
+    let signed: serde_json::Value = serde_json::from_str(&raw_records[0]).unwrap();
+    let body: serde_json::Value = serde_json::from_str(signed["body"].as_str().unwrap()).unwrap();
+    let id_b64 = body["id"].as_str().unwrap();
+    let algorithm: Algorithm = serde_json::from_value(body["algorithm"].clone()).unwrap();
+    let aad = format!(
+        "dp2|{id_b64}|{}|{}|{}|{:?}|{}",
+        body["created"].as_u64().unwrap(),
+        body["activates"].as_u64().unwrap(),
+        body["expires"].as_u64().unwrap(),
+        algorithm,
+        body["encryptor"].as_str().unwrap()
+    );
+    let blob = B64.decode(body["secret"].as_str().unwrap()).unwrap();
+    let decrypted = KekEncryptor::new(kek)
+        .decrypt(&blob, aad.as_bytes())
+        .unwrap();
+    assert_eq!(&*decrypted, seen[0].secret.as_slice());
+
+    // A failing sink prevents key creation and persistence.
+    let repo = Arc::new(MemoryRepository::default());
+    let p = DataProtectionProvider::builder(repo.clone(), KekEncryptor::new([22; 32]))
+        .add_escrow_sink(FailingSink)
+        .build()
+        .unwrap();
+    let s = p.create_protector("p");
+    assert!(matches!(s.protect(b"v"), Err(Error::Storage(_))));
+    assert!(p.key_manager().keys().unwrap().is_empty());
+    assert!(repo.load().unwrap().is_empty());
+    assert!(p.key_manager().create_key(now, now + DAY * 30).is_err());
+    assert!(repo.load().unwrap().is_empty());
+}
+
+#[test]
+fn revocation_dates_and_revoke_all_before() {
+    let now = Arc::new(AtomicU64::new(1_000_000));
+    let clock = now.clone();
+    let repo = Arc::new(MemoryRepository::default());
+    let make = |repo: Arc<MemoryRepository>, clock: Arc<AtomicU64>| {
+        let mut b = DataProtectionProvider::builder(repo, KekEncryptor::new([23; 32]))
+            .disable_automatic_key_generation();
+        b.clock = Arc::new(move || clock.load(SeqCst));
+        b.build().unwrap()
+    };
+    let p = make(repo.clone(), clock.clone());
+    let km = p.key_manager();
+    let at = |secs: u64| UNIX_EPOCH + Duration::from_secs(secs);
+    let base = 1_000_000u64;
+
+    let k1 = km.create_key(at(base), at(base + 10_000)).unwrap(); // created at base
+    now.store(base + 100, SeqCst);
+    let k2 = km.create_key(at(base + 100), at(base + 10_100)).unwrap(); // created at base + 100
+    now.store(base + 200, SeqCst);
+    let k3 = km.create_key(at(base + 200), at(base + 10_200)).unwrap(); // created at base + 200
+
+    // Strictly before: k1 and k2 are revoked at the given date, k3 stays active.
+    km.revoke_all_before(at(base + 200), "old").unwrap();
+    let keys = km.keys().unwrap();
+    let get = |id| keys.iter().find(|k| k.id == id).unwrap();
+    assert_eq!(get(k1).status, KeyStatus::Revoked);
+    assert_eq!(get(k1).revoked_at, Some(at(base + 200)));
+    assert_eq!(get(k1).revocation_reason.as_deref(), Some("old"));
+    assert_eq!(get(k2).status, KeyStatus::Revoked);
+    assert_eq!(get(k2).revoked_at, Some(at(base + 200)));
+    assert_eq!(get(k3).status, KeyStatus::Active);
+    assert_eq!(get(k3).revoked_at, None);
+
+    // Revocation dates survive restart.
+    let p2 = make(repo.clone(), clock.clone());
+    let keys2 = p2.key_manager().keys().unwrap();
+    let get2 = |id| keys2.iter().find(|k| k.id == id).unwrap();
+    assert_eq!(get2(k1).status, KeyStatus::Revoked);
+    assert_eq!(get2(k1).revoked_at, Some(at(base + 200)));
+    assert_eq!(get2(k3).status, KeyStatus::Active);
+
+    now.store(base + 500, SeqCst);
+    p2.key_manager().revoke_key(k3, "leak").unwrap();
+    let keys3 = p2.key_manager().keys().unwrap();
+    let k3_info = keys3.iter().find(|k| k.id == k3).unwrap();
+    assert_eq!(k3_info.status, KeyStatus::Revoked);
+    assert_eq!(k3_info.revoked_at, Some(at(base + 500)));
+    assert_eq!(k3_info.revocation_reason.as_deref(), Some("leak"));
+
+    // revoke_all still revokes keys created in the same second.
+    now.store(base + 600, SeqCst);
+    let k4 = p2
+        .key_manager()
+        .create_key(at(base + 600), at(base + 10_600))
+        .unwrap();
+    p2.key_manager().revoke_all("now").unwrap();
+    let keys4 = p2.key_manager().keys().unwrap();
+    assert_eq!(
+        keys4.iter().find(|k| k.id == k4).unwrap().status,
+        KeyStatus::Revoked
+    );
+    assert_eq!(
+        keys4.iter().find(|k| k.id == k4).unwrap().revoked_at,
+        Some(at(base + 600))
+    );
+}
+
+#[test]
+fn key_ring_revision_and_wait_for_change() {
+    let repo = Arc::new(MemoryRepository::default());
+    let p = DataProtectionProvider::builder(repo.clone(), KekEncryptor::new([24; 32]))
+        .build()
+        .unwrap();
+    let km = p.key_manager();
+    let since = km.revision();
+    assert_eq!(km.wait_for_change(since, Duration::from_millis(20)), since);
+
+    let waiter = km.clone();
+    let handle = thread::spawn(move || waiter.wait_for_change(since, Duration::from_secs(5)));
+    thread::sleep(Duration::from_millis(50));
+    let now = SystemTime::now();
+    km.create_key(now, now + DAY * 30).unwrap();
+    let after_create = handle.join().unwrap();
+    assert!(after_create > since);
+
+    let id = km.keys().unwrap()[0].id;
+    let before_revoke = km.revision();
+    km.revoke_key(id, "x").unwrap();
+    assert!(km.revision() > before_revoke);
+
+    // Another instance's change is picked up by an explicit refresh.
+    let other = DataProtectionProvider::builder(repo.clone(), KekEncryptor::new([24; 32]))
+        .build()
+        .unwrap();
+    let other_km = other.key_manager();
+    let before = other_km.revision();
+    let now = SystemTime::now();
+    km.create_key(now, now + DAY * 30).unwrap();
+    assert_eq!(other_km.revision(), before);
+    other_km.refresh().unwrap();
+    assert!(other_km.revision() > before);
+}
+
+#[test]
+fn cookie_options_attributes_and_injection_validation() {
+    let p = DataProtectionProvider::ephemeral().unwrap();
+    let opts = CookieOptions {
+        path: "/app".into(),
+        domain: Some("example.com".into()),
+        secure: false,
+        http_only: false,
+        same_site: SameSite::Strict,
+        max_age: Some(Duration::from_secs(120)),
+    };
+    let c = ProtectedCookie::with_options(&p, "prefs", opts).unwrap();
+    let set = c.set_cookie("dark", DAY).unwrap();
+    assert_eq!(set.len(), 1);
+    assert!(set[0].starts_with("prefs="));
+    assert!(
+        set[0].ends_with("; Max-Age=120; Path=/app; SameSite=Strict; Domain=example.com"),
+        "{}",
+        set[0]
+    );
+    assert!(!set[0].contains("HttpOnly"));
+    assert!(!set[0].contains("Secure"));
+    assert_eq!(
+        c.delete_cookie(set[0].split(';').next().unwrap()),
+        vec!["prefs=; Max-Age=0; Path=/app; SameSite=Strict; Domain=example.com".to_string()]
+    );
+
+    let c2 = ProtectedCookie::with_options(
+        &p,
+        "s",
+        CookieOptions {
+            same_site: SameSite::None,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let set2 = c2.set_cookie("v", Duration::from_secs(5)).unwrap();
+    assert!(set2[0].ends_with("; Max-Age=5; Path=/; HttpOnly; Secure; SameSite=None"));
+
+    let value = "x".repeat(10_000);
+    let large = c.set_cookie(&value, DAY).unwrap();
+    assert!(large.len() > 2);
+    for line in &large {
+        assert!(line.ends_with("; Max-Age=120; Path=/app; SameSite=Strict; Domain=example.com"));
+    }
+    let header: String = large
+        .iter()
+        .map(|l| l.split(';').next().unwrap())
+        .collect::<Vec<_>>()
+        .join("; ");
+    assert_eq!(c.read(&header).unwrap(), Some(value));
+    let deleted = c.delete_cookie(&header);
+    assert_eq!(deleted.len(), large.len());
+    for line in &deleted {
+        assert!(line.ends_with("=; Max-Age=0; Path=/app; SameSite=Strict; Domain=example.com"));
+    }
+
+    for bad_path in ["", "relative", "/a;b", "/a,b", "/a\r\nX: y", "/a b"] {
+        let opts = CookieOptions {
+            path: bad_path.into(),
+            ..Default::default()
+        };
+        assert!(
+            matches!(
+                ProtectedCookie::with_options(&p, "c", opts),
+                Err(Error::Config(_))
+            ),
+            "path {bad_path:?}"
+        );
+    }
+    for bad_domain in [
+        "",
+        "bad;domain",
+        "exa mple.com",
+        "evil.com\r\nX: y",
+        "example/com",
+        "-",
+        ".",
+    ] {
+        let opts = CookieOptions {
+            domain: Some(bad_domain.into()),
+            ..Default::default()
+        };
+        assert!(
+            matches!(
+                ProtectedCookie::with_options(&p, "c", opts),
+                Err(Error::Config(_))
+            ),
+            "domain {bad_domain:?}"
+        );
+    }
+    for good_domain in [".example.com", "sub-1.example.com"] {
+        let opts = CookieOptions {
+            domain: Some(good_domain.into()),
+            ..Default::default()
+        };
+        assert!(
+            ProtectedCookie::with_options(&p, "c", opts).is_ok(),
+            "domain {good_domain:?}"
+        );
+    }
+}
+
+#[cfg(feature = "certificate")]
+#[test]
+fn certificate_pkcs12_and_file_helpers() {
+    use crate::encryptor::CertificateEncryptor;
+
+    let pfx = include_bytes!("../tests/test-cert.pfx");
+    let enc = CertificateEncryptor::from_pkcs12(pfx, "test").unwrap();
+    let blob = enc.encrypt(&[9; 32], b"meta").unwrap();
+    assert_eq!(*enc.decrypt(&blob, b"meta").unwrap(), vec![9; 32]);
+    assert!(enc.decrypt(&blob, b"other").is_err());
+    assert!(CertificateEncryptor::from_pkcs12(pfx, "wrong").is_err());
+    assert!(CertificateEncryptor::from_pkcs12(b"garbage", "test").is_err());
+
+    let d = dir();
+    std::fs::create_dir_all(&d).unwrap();
+    let pfx_path = d.join("test.pfx");
+    std::fs::write(&pfx_path, pfx).unwrap();
+    let from_file = CertificateEncryptor::from_pkcs12_file(&pfx_path, "test").unwrap();
+    let blob = from_file.encrypt(&[8; 32], b"meta").unwrap();
+    assert_eq!(*from_file.decrypt(&blob, b"meta").unwrap(), vec![8; 32]);
+
+    let from_pem_files =
+        CertificateEncryptor::from_pem_file("tests/test-cert.pem", "tests/test-key.pem").unwrap();
+    let blob = from_pem_files.encrypt(&[7; 32], b"meta").unwrap();
+    assert_eq!(
+        *from_pem_files.decrypt(&blob, b"meta").unwrap(),
+        vec![7; 32]
+    );
+
+    let repo = Arc::new(MemoryRepository::default());
+    let make = || {
+        DataProtectionProvider::builder(
+            repo.clone(),
+            CertificateEncryptor::from_pkcs12(pfx, "test").unwrap(),
+        )
+        .build()
+        .unwrap()
+        .create_protector("p")
+    };
+    let token = make().protect(b"pfx").unwrap();
+    assert_eq!(make().unprotect(&token).unwrap(), b"pfx");
+    std::fs::remove_dir_all(d).unwrap();
+}
+
+#[cfg(all(windows, feature = "dpapi-ng"))]
+#[test]
+fn dpapi_ng_protect_unprotect() {
+    use crate::encryptor::{DpapiNgEncryptor, KeyEncryptor};
+
+    for descriptor in ["LOCAL=user", "LOCAL=machine"] {
+        let e = DpapiNgEncryptor::new(descriptor);
+        let blob = e.encrypt(&[9; 32], b"meta").unwrap();
+        assert!(!blob.windows(32).any(|w| w == [9; 32]));
+        assert_eq!(*e.decrypt(&blob, b"meta").unwrap(), vec![9; 32]);
+        assert!(e.decrypt(&blob, b"other").is_err());
+        let mut bad = blob.clone();
+        let last = bad.len() - 1;
+        bad[last] ^= 1;
+        assert!(e.decrypt(&bad, b"meta").is_err());
+
+        let d = dir();
+        let make = || {
+            DataProtectionProvider::builder(
+                FileRepository::new(&d).unwrap(),
+                DpapiNgEncryptor::new(descriptor),
+            )
+            .integrity_key([6; 32])
+            .build()
+            .unwrap()
+            .create_protector("p")
+        };
+        let token = make().protect(b"v").unwrap();
+        assert_eq!(make().unprotect(&token).unwrap(), b"v");
+        std::fs::remove_dir_all(d).unwrap();
+    }
+    assert!(
+        DpapiNgEncryptor::new("NOT A VALID DESCRIPTOR ???")
+            .encrypt(&[1; 32], b"meta")
+            .is_err()
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn file_repository_restricts_windows_acl() {
+    use windows_sys::Win32::{
+        Foundation::LocalFree,
+        Security::{
+            ACL, ACL_SIZE_INFORMATION, AclSizeInformation,
+            Authorization::{GetNamedSecurityInfoW, SE_FILE_OBJECT},
+            DACL_SECURITY_INFORMATION, GetAclInformation, PSECURITY_DESCRIPTOR,
+        },
+    };
+
+    fn ace_count(path: &std::path::Path) -> u32 {
+        use std::os::windows::ffi::OsStrExt;
+        let w: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        // SAFETY: path is null terminated; the descriptor is freed once.
+        unsafe {
+            let mut dacl: *mut ACL = std::ptr::null_mut();
+            let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+            let err = GetNamedSecurityInfoW(
+                w.as_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut dacl,
+                std::ptr::null_mut(),
+                &mut sd,
+            );
+            assert_eq!(err, 0);
+            assert!(!dacl.is_null());
+            let mut info: ACL_SIZE_INFORMATION = std::mem::zeroed();
+            assert_ne!(
+                GetAclInformation(
+                    dacl,
+                    (&mut info as *mut ACL_SIZE_INFORMATION).cast(),
+                    std::mem::size_of::<ACL_SIZE_INFORMATION>() as u32,
+                    AclSizeInformation,
+                ),
+                0
+            );
+            LocalFree(sd.cast());
+            info.AceCount
+        }
+    }
+
+    let d = dir();
+    let repo = FileRepository::new(&d).unwrap();
+    repo.store("key-1", "record").unwrap();
+    assert_eq!(ace_count(&d), 1);
+    assert_eq!(ace_count(&d.join("key-1.json")), 1);
+    std::fs::remove_dir_all(d).unwrap();
+}
+
+/// Needs a server: DP_POSTGRES_URL=postgres://postgres:postgres@127.0.0.1:5432/postgres
+#[cfg(feature = "postgres")]
+#[test]
+fn postgres() {
+    let Ok(url) = std::env::var("DP_POSTGRES_URL") else {
+        return;
+    };
+    let make = || {
+        DataProtectionProvider::builder(
+            PostgresRepository::new(&url).unwrap(),
+            KekEncryptor::new([12; 32]),
+        )
+        .application_name("rustdp-postgres-test")
+        .build()
+        .unwrap()
+        .create_protector("p")
+    };
+    let token = make().protect(b"v").unwrap();
+    assert_eq!(make().unprotect(&token).unwrap(), b"v");
+}

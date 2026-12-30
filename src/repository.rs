@@ -22,10 +22,117 @@ impl<T: KeyRepository + ?Sized> KeyRepository for std::sync::Arc<T> {
 
 pub struct FileRepository(PathBuf);
 
+#[cfg(windows)]
+fn current_user_sid() -> Result<String> {
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, HANDLE, LocalFree},
+        Security::{
+            Authorization::ConvertSidToStringSidW, GetTokenInformation, TOKEN_QUERY, TOKEN_USER,
+            TokenUser,
+        },
+        System::Threading::{GetCurrentProcess, OpenProcessToken},
+    };
+    // SAFETY: handles and buffers are freed on every path; lengths are checked.
+    unsafe {
+        let mut token: HANDLE = std::ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return Err(Error::Io(std::io::Error::last_os_error()));
+        }
+        let mut len = 0u32;
+        let _ = GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut len);
+        let mut buf = vec![0u8; len as usize];
+        let ok = GetTokenInformation(token, TokenUser, buf.as_mut_ptr().cast(), len, &mut len);
+        CloseHandle(token);
+        if ok == 0 {
+            return Err(Error::Io(std::io::Error::last_os_error()));
+        }
+        let user = &*(buf.as_ptr() as *const TOKEN_USER);
+        let mut sid: windows_sys::core::PWSTR = std::ptr::null_mut();
+        if ConvertSidToStringSidW(user.User.Sid, &mut sid) == 0 {
+            return Err(Error::Io(std::io::Error::last_os_error()));
+        }
+        let mut n = 0usize;
+        while *sid.add(n) != 0 {
+            n += 1;
+        }
+        let s = String::from_utf16_lossy(std::slice::from_raw_parts(sid, n));
+        LocalFree(sid.cast());
+        Ok(s)
+    }
+}
+
+#[cfg(windows)]
+fn restrict(path: &std::path::Path, dir: bool) -> Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::{
+        Foundation::LocalFree,
+        Security::{
+            ACL,
+            Authorization::{
+                ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+                SE_FILE_OBJECT, SetNamedSecurityInfoW,
+            },
+            DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl,
+            PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+        },
+    };
+    let sid = current_user_sid()?;
+    let sddl = if dir {
+        format!("D:P(A;OICI;FA;;;{sid})")
+    } else {
+        format!("D:P(A;;FA;;;{sid})")
+    };
+    let sddl_w: Vec<u16> = sddl.encode_utf16().chain(std::iter::once(0)).collect();
+    let path_w: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: all buffers are null-terminated and outlive the calls; the descriptor
+    // is freed once after SetNamedSecurityInfoW copies the DACL.
+    unsafe {
+        let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+        if ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl_w.as_ptr(),
+            SDDL_REVISION_1,
+            &mut sd,
+            std::ptr::null_mut(),
+        ) == 0
+        {
+            return Err(Error::Io(std::io::Error::last_os_error()));
+        }
+        let mut present = 0;
+        let mut dacl: *mut ACL = std::ptr::null_mut();
+        let mut defaulted = 0;
+        if GetSecurityDescriptorDacl(sd, &mut present, &mut dacl, &mut defaulted) == 0
+            || present == 0
+        {
+            LocalFree(sd);
+            return Err(Error::Io(std::io::Error::last_os_error()));
+        }
+        let err = SetNamedSecurityInfoW(
+            path_w.as_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            dacl,
+            std::ptr::null_mut(),
+        );
+        LocalFree(sd);
+        if err != 0 {
+            return Err(Error::Io(std::io::Error::from_raw_os_error(err as i32)));
+        }
+    }
+    Ok(())
+}
+
 impl FileRepository {
     pub fn new(dir: impl Into<PathBuf>) -> Result<Self> {
         let dir = dir.into();
         fs::create_dir_all(&dir)?;
+        #[cfg(windows)]
+        restrict(&dir, true)?;
         Ok(Self(dir))
     }
 }
@@ -58,6 +165,11 @@ impl KeyRepository for FileRepository {
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
         let mut file = opts.open(&tmp)?;
+        #[cfg(windows)]
+        if let Err(e) = restrict(&tmp, false) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
         file.write_all(record.as_bytes())?;
         file.sync_all()?;
         fs::rename(tmp, self.0.join(format!("{name}.json")))?;
@@ -119,6 +231,48 @@ impl KeyRepository for SqliteRepository {
             .execute(
                 "INSERT OR REPLACE INTO dp_keys (name, record) VALUES (?1, ?2)",
                 [name, record],
+            )
+            .map_err(db)?;
+        Ok(())
+    }
+}
+
+/// PostgreSQL repository. Records live in a `dp_keys(name, record)` table.
+#[cfg(feature = "postgres")]
+pub struct PostgresRepository(Mutex<postgres::Client>);
+
+#[cfg(feature = "postgres")]
+impl PostgresRepository {
+    pub fn new(url: &str) -> Result<Self> {
+        let mut client = postgres::Client::connect(url, postgres::NoTls).map_err(db)?;
+        client
+            .batch_execute(
+                "CREATE TABLE IF NOT EXISTS dp_keys (name TEXT PRIMARY KEY, record TEXT NOT NULL)",
+            )
+            .map_err(db)?;
+        Ok(Self(Mutex::new(client)))
+    }
+}
+
+#[cfg(feature = "postgres")]
+impl KeyRepository for PostgresRepository {
+    fn load(&self) -> Result<Vec<String>> {
+        let mut client = self.0.lock().unwrap();
+        let rows = client
+            .query("SELECT record FROM dp_keys", &[])
+            .map_err(db)?;
+        rows.into_iter()
+            .map(|row| row.try_get(0).map_err(db))
+            .collect()
+    }
+    fn store(&self, name: &str, record: &str) -> Result<()> {
+        self.0
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO dp_keys (name, record) VALUES ($1, $2) \
+                 ON CONFLICT (name) DO UPDATE SET record = EXCLUDED.record",
+                &[&name, &record],
             )
             .map_err(db)?;
         Ok(())
