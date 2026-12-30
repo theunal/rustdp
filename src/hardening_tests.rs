@@ -168,6 +168,40 @@ fn tampered_or_forged_records_fail_closed() {
 }
 
 #[test]
+fn unknown_key_reload_is_throttled() {
+    let repo = Arc::new(Flaky::default());
+    let s = builder(&repo)
+        .refresh_interval(Duration::from_secs(3600))
+        .miss_refresh_interval(MS * 500)
+        .build()
+        .unwrap()
+        .create_protector("p");
+    let _ = s.protect(b"v").unwrap();
+
+    // valid payload header shape, unknown key id
+    let mut unknown = vec![0u8; 80];
+    unknown[..4].copy_from_slice(b"RDP2");
+    unknown[4..20].copy_from_slice(&[9u8; 16]);
+    let before = repo.loads.load(SeqCst);
+    for _ in 0..50 {
+        assert!(s.unprotect(&unknown).is_err());
+    }
+    assert_eq!(
+        repo.loads.load(SeqCst) - before,
+        1,
+        "miss must be throttled"
+    );
+
+    thread::sleep(MS * 550);
+    assert!(s.unprotect(&unknown).is_err());
+    assert_eq!(
+        repo.loads.load(SeqCst) - before,
+        2,
+        "a reload is allowed after miss_refresh_interval"
+    );
+}
+
+#[test]
 fn failed_rotation_keeps_current_key() {
     let repo = Arc::new(Flaky::default());
     let now = Arc::new(AtomicU64::new(1_000_000));

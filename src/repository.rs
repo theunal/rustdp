@@ -43,9 +43,10 @@ impl KeyRepository for FileRepository {
     }
 
     fn store(&self, name: &str, record: &str) -> Result<()> {
-        if !name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        if name.is_empty()
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
         {
             return Err(Error::Storage("invalid record name".into()));
         }
