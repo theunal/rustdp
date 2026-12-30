@@ -23,7 +23,7 @@ impl<T: KeyRepository + ?Sized> KeyRepository for std::sync::Arc<T> {
 pub struct FileRepository(PathBuf);
 
 #[cfg(windows)]
-fn current_user_sid() -> Result<String> {
+pub(crate) fn current_user_sid() -> Result<String> {
     use windows_sys::Win32::{
         Foundation::{CloseHandle, HANDLE, LocalFree},
         Security::{
@@ -132,7 +132,17 @@ impl FileRepository {
         let dir = dir.into();
         fs::create_dir_all(&dir)?;
         #[cfg(windows)]
-        restrict(&dir, true)?;
+        {
+            restrict(&dir, true)?;
+            // Records written by older versions may still have an inherited, broader DACL.
+            for entry in fs::read_dir(&dir)? {
+                let entry = entry?;
+                let path = entry.path();
+                if entry.file_type()?.is_file() && path.extension().is_some_and(|e| e == "json") {
+                    restrict(&path, false)?;
+                }
+            }
+        }
         Ok(Self(dir))
     }
 }
@@ -196,7 +206,7 @@ impl KeyRepository for MemoryRepository {
 #[cfg(feature = "sqlite")]
 pub struct SqliteRepository(Mutex<rusqlite::Connection>);
 
-#[cfg(feature = "sqlite")]
+#[cfg(any(feature = "sqlite", feature = "postgres", feature = "redis"))]
 fn db(e: impl std::fmt::Display) -> Error {
     Error::Storage(e.to_string())
 }
@@ -238,13 +248,23 @@ impl KeyRepository for SqliteRepository {
 }
 
 /// PostgreSQL repository. Records live in a `dp_keys(name, record)` table.
+/// TLS is enabled according to the URL's `sslmode` setting using the operating
+/// system trust store and certificate verification.
 #[cfg(feature = "postgres")]
 pub struct PostgresRepository(Mutex<postgres::Client>);
 
 #[cfg(feature = "postgres")]
 impl PostgresRepository {
     pub fn new(url: &str) -> Result<Self> {
-        let mut client = postgres::Client::connect(url, postgres::NoTls).map_err(db)?;
+        let connector = native_tls::TlsConnector::builder().build().map_err(db)?;
+        Self::with_tls_connector(url, connector)
+    }
+
+    /// Connects with a caller-supplied TLS configuration, e.g. for a private CA or
+    /// client certificate. `sslmode=disable` still disables TLS.
+    pub fn with_tls_connector(url: &str, connector: native_tls::TlsConnector) -> Result<Self> {
+        let tls = postgres_native_tls::MakeTlsConnector::new(connector);
+        let mut client = postgres::Client::connect(url, tls).map_err(db)?;
         client
             .batch_execute(
                 "CREATE TABLE IF NOT EXISTS dp_keys (name TEXT PRIMARY KEY, record TEXT NOT NULL)",

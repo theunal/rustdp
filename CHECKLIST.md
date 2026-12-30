@@ -1,0 +1,185 @@
+# rustdp ↔ ASP.NET Core Data Protection özellik karşılaştırma listesi
+
+Durumlar: `[x]` tamam, `[~]` kısmi / bilinçli sınırlı, `[ ]` yok, `[–]` kapsam dışı (bilinçli olarak yapılmayacak).
+
+> Not: Amaç işlevsel özellik eşdeğerliğidir. .NET XML anahtar halkası, `RDP2` token biçimi ve
+> kriptografik wire format uyumluluğu hedeflenmedi.
+
+## 1. Temel veri koruma API'leri
+
+- [x] `IDataProtectionProvider` → `DataProtectionProvider`
+  - `builder(...)`, `new(...)`, `ephemeral()`, `key_manager()`, `create_protector(...)`
+- [x] `IDataProtector` → `DataProtector`
+  - `protect`, `unprotect`, `protect_str`, `unprotect_str`
+- [x] Amaç zinciri (purpose chaining) → `create_protector(sub)`
+- [x] Uygulama adı / application discriminator → `.application_name(...)`
+- [x] Amaç bileşenlerinin length-prefixed ayrıştırılması (çakışma koruması)
+- [x] `ITimeLimitedDataProtector` → `TimeLimitedDataProtector`
+  - `protect`, `protect_until`, `unprotect_with_expiry`, `protect_str`, `unprotect_str`
+- [x] `IPersistedDataProtector` / `DangerousUnprotect`
+  - `dangerous_unprotect(data, ignore_revocation)` → `Unprotected { data, requires_migration, was_revoked }`
+- [x] İptal edilmiş anahtarla okumayı reddetme (`Error::Revoked`)
+- [x] Süresi dolmuş anahtarla eski veriyi okuyabilme
+- [x] `protect_str` / `unprotect_str` Base64 kolaylıkları
+- [–] .NET `IServiceCollection` / DI / `IOptions` entegrasyonu (Rust crate'i framework bağımsız)
+
+## 2. Kriptografik algoritmalar
+
+- [x] AES-256-GCM
+- [x] AES-192-GCM
+- [x] AES-128-GCM
+- [x] ChaCha20Poly1305
+- [x] AES-128/192/256-CBC + HMAC-SHA256 (encrypt-then-MAC, PKCS#7)
+- [x] AES-128/192/256-CBC + HMAC-SHA512 (encrypt-then-MAC, PKCS#7)
+- [x] `.cryptographic_algorithms(encryption, validation)` (`.NET UseCryptographicAlgorithms`)
+- [x] `.algorithm(Algorithm::...)` doğrudan seçim
+- [x] Varsayılan yeni anahtar algoritması: `Aes256Gcm` (kullanıcı kararı)
+- [x] Algoritma seçimi yalnızca yeni anahtarlara uygulanır; eski anahtarlar kendi algoritmasını korur
+- [x] AEAD header/AAD bağlaması (magic + key id + salt + nonce)
+- [x] CBC modunda IV + ciphertext + MAC düzeni, AAD + IV + ciphertext MAC kapsamı
+- [x] Sabit zamanlı MAC doğrulama, hatalı padding/truncation/tamper reddi
+- [x] `AuthenticatedEncryptor` trait'i ve `.custom_algorithm(...)`
+- [x] `Algorithm::Custom(String)`; kayıtlı olmayan özel algoritmada fail-closed
+- [~] KDF: HKDF-SHA256; .NET'in kendi türetme/format yapısından farklı (wire uyumu yok)
+- [~] Varsayılan algoritma .NET varsayılanından farklı olabilir (bu projede bilinçli olarak AES-256-GCM)
+- [–] .NET token/anahtar XML wire formatı ile karşılıklı okuma/yazma
+
+## 3. Anahtar halkası (key ring) ve yaşam döngüsü
+
+- [x] Anahtar oluşturma / rotasyon / aktivasyon / son kullanma
+- [x] Otomatik yeni anahtar üretimi (varsayılan açık)
+- [x] `.disable_automatic_key_generation()`
+- [x] Anahtar ömrü ayarı ve doğrulaması (7 gün – 100 yıl)
+- [x] Süre dolmadan önce successor anahtar oluşturma (`PROPAGATION = 2 gün`)
+- [x] Saat sapması toleransı (`CLOCK_SKEW = 300 sn`)
+- [x] Key status: `Pending`, `Active`, `Expired`, `Revoked`
+- [x] `KeyManager::keys()` → `KeyInfo` listesi (tarihler, algoritma, encryptor, durum, iptal nedeni)
+- [x] `KeyManager::create_key(activates, expires)`
+- [x] `KeyManager::revoke_key(id, reason)`
+- [x] `KeyManager::revoke_all(reason)`
+- [x] `KeyManager::revoke_all_before(date, reason)` → .NET `RevokeAllKeys(revocationDate, reason)` karşılığı
+- [x] `KeyInfo.revoked_at` ve iptal tarihinin kalıcı kaydı
+- [x] `KeyManager::refresh()`
+- [x] `KeyManager::revision()` (yerel monoton sürüm)
+- [x] `KeyManager::wait_for_change(since, timeout)` (Condvar ile uyandırma)
+- [x] Birden çok örnek arasında oluşturma/rotasyon yarışına karşı yazıcı kilidi
+- [x] Depo kesintisinde `max_stale` süresine kadar cache servisi
+- [x] Başarısız depo erişiminde `retry_interval` geri çekilmesi
+- [x] Bilinmeyen key id için `miss_refresh_interval` ile sınırlı yeniden yükleme
+- [x] Bozuk/imzasız kayıtta fail-closed davranış
+- [x] Yeniden yüklemede tek uçuş (single-flight) ve eski yüklemenin yenisini ezmemesi
+- [x] `reload` sırasında gerçek değişiklikte revision artışı
+- [~] Key id 16 byte rastgele; .NET GUID eşdeğeri değil (kendi formatı)
+- [ ] Dış `IKeyResolver` arayüzü (ör. harici depodan key id ile anahtar çözme)
+- [–] .NET key ring XML dosya biçimi / `KeyRingProvider` iç yapısıyla birebir eşleşme
+
+## 4. Anahtarın diskte/DB'de korunması (KeyEncryptor)
+
+- [x] `KeyEncryptor` trait'i (kind, encrypt, decrypt, integrity_key)
+- [x] KEK tabanlı AES-256-GCM şifreleyici → `KekEncryptor`
+- [x] Sertifika ile RSA-OAEP-SHA256 → `CertificateEncryptor`
+  - PEM metin / dosya
+  - PKCS#12/PFX metin / dosya (`from_pkcs12`, `from_pkcs12_file`)
+  - Sertifika-geçerlilik ve güven zinciri kontrolü bilinçli olarak yapılmaz
+- [x] Windows DPAPI → `DpapiEncryptor` (`machine` / kullanıcı kapsamı)
+- [x] Windows DPAPI-NG → `DpapiNgEncryptor` (`LOCAL=user`, `LOCAL=machine`, SID vb.)
+- [x] DPAPI-NG'de AAD'nin blob içine uzunluk önekli eklenmesi ve açarken doğrulanması
+- [x] Eski encryptor ile okuma / yeni encryptor ile yazma → `.add_decryptor(...)`
+- [x] `integrity_key` ile kayıt bütünlüğü imzası; ilk anahtar imzalar, diğerleri doğrular
+- [x] Kayıt HMAC-SHA256 ile imzalanır, encryptor kind kayda yazılır
+- [x] DPAPI/DPAPI-NG için `integrity_key` zorunluluğu
+- [x] Custom `KeyEncryptor` arayüzü ile HSM/cloud KMS entegrasyonuna açık yapı
+- [ ] Hazır Azure Key Vault / AWS KMS / GCP KMS / HSM encryptor'ları
+- [~] `NullXmlEncryptor` benzeri şifresiz saklama bilinçli olarak yok
+
+## 5. Anahtar depoları (KeyRepository)
+
+- [x] `KeyRepository` trait'i (`load`, `store`)
+- [x] `MemoryRepository`
+- [x] `FileRepository` (atomik yazma, geçersiz isim reddi, geçici dosya temizliği)
+- [x] `FileRepository` Windows ACL sertleştirmesi (dizin, yeni ve mevcut kayıt dosyaları; protected DACL ve geçerli kullanıcı SID testi)
+- [x] `SqliteRepository` (`sqlite` özelliği)
+- [x] `RedisRepository` (`redis` özelliği, `DP_REDIS_URL` testleri)
+- [x] `PostgresRepository` (`postgres` özelliği, `dp_keys` tablosu, CI servisi, `sslmode` TLS ve `with_tls_connector`)
+- [ ] Windows Registry deposu (`RegistryXmlRepository` karşılığı)
+- [ ] EF Core / SQL Server deposu
+- [ ] Azure Blob/Table Storage depoları
+- [ ] AWS S3 / GCP Storage gibi bulut depoları
+- [~] Bulut SDK'ları ayrı companion crate politikası gereği bu crate'e dahil edilmedi
+
+## 6. Key escrow
+
+- [x] `KeyEscrowSink` trait'i + `EscrowedKey` (id, tarihler, algoritma, ham secret)
+- [x] `.add_escrow_sink(...)` ile çoklu sink
+- [x] Escrow'un anahtar kalıcı yazılmadan **önce** çağrılması
+- [x] Sink hatasında anahtar oluşturmanın iptali (fail-closed)
+- [x] `Arc<T>` sink desteği
+- [ ] Hazır kurumsal escrow sink'leri (dosya/DB/KMS) — custom trait ile uygulanabilir
+
+## 7. Revocation / iptal
+
+- [x] Tekil anahtar iptali (`revoke_key`)
+- [x] Tüm anahtarları iptal (`revoke_all`)
+- [x] Tarihe göre toplu iptal (`revoke_all_before`)
+- [x] İptal kaydında tarih ve neden
+- [x] İptal kayıtlarının yeniden yüklemede kalıcı olması
+- [x] Çalışan örnekte silinen iptal kaydının hatırlanması
+- [x] İptal edilmiş anahtarla normal `unprotect` reddi
+- [x] `dangerous_unprotect(..., true)` ile iptal edilmiş anahtarla kontrollü okuma
+- [x] `requires_migration` / `was_revoked` bilgisi
+- [x] `refresh_interval` + `max_stale` ile iptal yayılım gecikmesi sınırı
+- [~] İmza silinen eski iptal kaydını tek başına yakalayamaz (dokümante edilmiş sınır)
+
+## 8. Web / cookie / antiforgery
+
+- [x] `ProtectedCookie` ile şifreli, süreli cookie
+- [x] Büyük değerler için parçalı cookie (`chunks-N` / `nameC1...`)
+- [x] `delete_cookie` (parçalar dahil)
+- [x] `SameSite` (`Strict`, `Lax`, `None`)
+- [x] `CookieOptions`: `Path`, `Domain`, `Secure`, `HttpOnly`, `SameSite`, `Max-Age`
+- [x] `ProtectedCookie::with_options(...)`
+- [x] Varsayılan cookie özniteliklerinin geriye dönük korunması
+- [x] `Path` ve `Domain` için header injection doğrulaması
+- [x] Basit antiforgery token çifti (`Antiforgery::issue`, `validate`)
+- [~] Antiforgery kapsamı basit tutuldu; karmaşık/çoklu token ve ASP.NET Core web parity ayrı crate'e planlandı
+- [–] Cookie authentication / session / TempData / MVC filtreleri / middleware entegrasyonu
+- [–] Cookie consent / policy / `IsEssential` gibi ASP.NET Core cookie modelinin tamamı
+
+## 9. Hata yönetimi, gözlemlenebilirlik, güvenlik
+
+- [x] Tipli hata enum'u (`Error`: Invalid, Tampered, Revoked, Expired, NoKey, UnknownKey, Encryptor, Io, Storage, Config, Unavailable, ...)
+- [x] `Result<T>` alias'ı
+- [x] `tracing` ile anahtar oluşturma/iptal/rotasyon/depo hataları loglama
+- [x] Sırların loglanmaması
+- [x] Hassas anahtarlarda `Zeroizing`
+- [x] Rastgelelik için OS RNG (`getrandom`)
+- [x] Fail-closed kayıt doğrulama ve bilinmeyen algoritma davranışı
+- [x] Windows'ta DPAPI/DPAPI-NG ve dosya ACL testleri (CI'da `windows-latest` job'u)
+- [x] Fuzz hedefi (`fuzz/fuzz_targets/untrusted.rs`) ve derlenebilir `fuzz` manifest'i
+- [x] Kapsamlı birim/entegrasyon/dayanıklılık testleri (44 test, tüm özelliklerle)
+- [x] CI: fmt, clippy `-D warnings`, testler, MSRV, Windows testleri, Redis + PostgreSQL servisleri, TLS'li PostgreSQL job'u
+- [ ] `cargo audit` / tedarik zinciri otomasyonunun CI'ya eklenmesi
+
+## 10. Test ve doğrulama özeti
+
+- [x] Tüm yerleşik algoritmaların roundtrip + tamper/truncation testleri
+- [x] AES-CBC bilinen cevap vektörleri (NIST)
+- [x] CBC-HMAC AAD bağlaması ve tek bit hata testleri
+- [x] Custom algoritma kayıt/restart/missing fail-closed testleri
+- [x] Escrow içeriği, ham anahtar eşleşmesi ve hata davranışı testleri
+- [x] Revocation tarihleri, restart kalıcılığı, `revoke_all_before` testleri
+- [x] Revision / `wait_for_change` / başka örnekten `refresh` testleri
+- [x] Cookie seçenekleri, injection doğrulaması, parçalı cookie testleri
+- [x] PFX/PEM sertifika ve dosya yardımcıları testleri
+- [x] DPAPI-NG ve Windows ACL testleri (Windows)
+- [x] Redis ve PostgreSQL entegrasyon testleri (ortam değişkeni varsa; CI'da çalışır)
+- [x] PostgreSQL TLS bağlantı testi (CI'da kendinden imzalı sertifikalı PostgreSQL container'ıyla çalışır)
+- [x] Dayanıklılık: kesinti, stale cache, eşzamanlı rotasyon, bozuk kayıt, iptal yayılımı
+
+## Özet
+
+**Tamamlanan çekirdek parite:** veri koruyucu API'leri, amaç izolasyonu, süreli koruma, genişletilmiş algoritma seti, custom algoritma, anahtar yaşam döngüsü, otomatik rotasyon, revizyon/uyandırma, escrow, iptal tarihleri, dosya/SQLite/Redis/PostgreSQL depoları, KEK/sertifika/DPAPI/DPAPI-NG encryptor'ları, temel cookie seçenekleri ve antiforgery.
+
+**Bilinçli olarak eksik bırakılanlar:** .NET wire/XML format uyumu, bulut SDK'ları, tam ASP.NET Core web/middleware paritesi, DI/IOptions entegrasyonu.
+
+**Sonraki mantıklı adımlar:** `IKeyResolver` benzeri harici anahtar çözme kancası, hazır bulut deposu/encryptor companion crate'leri, cookie consent/policy katmanı, genişletilmiş antiforgery crate'i ve CI'ya `cargo audit` eklenmesi.

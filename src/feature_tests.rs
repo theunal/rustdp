@@ -601,20 +601,22 @@ fn file_repository_restricts_windows_acl() {
     use windows_sys::Win32::{
         Foundation::LocalFree,
         Security::{
-            ACL, ACL_SIZE_INFORMATION, AclSizeInformation,
-            Authorization::{GetNamedSecurityInfoW, SE_FILE_OBJECT},
-            DACL_SECURITY_INFORMATION, GetAclInformation, PSECURITY_DESCRIPTOR,
+            ACCESS_ALLOWED_ACE, ACL, ACL_SIZE_INFORMATION, AclSizeInformation,
+            Authorization::{ConvertSidToStringSidW, GetNamedSecurityInfoW, SE_FILE_OBJECT},
+            DACL_SECURITY_INFORMATION, GetAce, GetAclInformation, GetSecurityDescriptorControl,
+            PSECURITY_DESCRIPTOR, PSID, SE_DACL_PROTECTED,
         },
     };
 
-    fn ace_count(path: &std::path::Path) -> u32 {
+    fn inspect(path: &std::path::Path) -> (usize, bool, Vec<String>) {
         use std::os::windows::ffi::OsStrExt;
         let w: Vec<u16> = path
             .as_os_str()
             .encode_wide()
             .chain(std::iter::once(0))
             .collect();
-        // SAFETY: path is null terminated; the descriptor is freed once.
+        // SAFETY: path is null terminated; all buffers outlive the APIs; the
+        // security descriptor and SID strings are freed once.
         unsafe {
             let mut dacl: *mut ACL = std::ptr::null_mut();
             let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
@@ -630,6 +632,13 @@ fn file_repository_restricts_windows_acl() {
             );
             assert_eq!(err, 0);
             assert!(!dacl.is_null());
+            let mut control: u16 = 0;
+            let mut revision: u32 = 0;
+            assert_ne!(
+                GetSecurityDescriptorControl(sd, &mut control, &mut revision),
+                0
+            );
+            let protected = control & SE_DACL_PROTECTED != 0;
             let mut info: ACL_SIZE_INFORMATION = std::mem::zeroed();
             assert_ne!(
                 GetAclInformation(
@@ -640,16 +649,43 @@ fn file_repository_restricts_windows_acl() {
                 ),
                 0
             );
+            let mut sids = Vec::new();
+            for i in 0..info.AceCount {
+                let mut ace_ptr: *mut core::ffi::c_void = std::ptr::null_mut();
+                assert_ne!(GetAce(dacl, i, &mut ace_ptr), 0);
+                let ace = &*(ace_ptr as *const ACCESS_ALLOWED_ACE);
+                if ace.Header.AceType == 0 {
+                    let sid: PSID = std::ptr::addr_of!(ace.SidStart).cast_mut().cast();
+                    let mut sid_w: windows_sys::core::PWSTR = std::ptr::null_mut();
+                    assert_ne!(ConvertSidToStringSidW(sid, &mut sid_w), 0);
+                    let mut n = 0usize;
+                    while *sid_w.add(n) != 0 {
+                        n += 1;
+                    }
+                    let s = String::from_utf16_lossy(std::slice::from_raw_parts(sid_w, n));
+                    LocalFree(sid_w.cast());
+                    sids.push(s);
+                }
+            }
             LocalFree(sd.cast());
-            info.AceCount
+            (info.AceCount as usize, protected, sids)
         }
     }
 
+    let expected_sid = crate::repository::current_user_sid().unwrap();
     let d = dir();
+    std::fs::create_dir_all(&d).unwrap();
+    // A record left by an older version with inherited permissions must be hardened too.
+    std::fs::write(d.join("old.json"), "record").unwrap();
     let repo = FileRepository::new(&d).unwrap();
     repo.store("key-1", "record").unwrap();
-    assert_eq!(ace_count(&d), 1);
-    assert_eq!(ace_count(&d.join("key-1.json")), 1);
+
+    for path in [d.clone(), d.join("old.json"), d.join("key-1.json")] {
+        let (count, protected, sids) = inspect(&path);
+        assert_eq!(count, 1, "{}", path.display());
+        assert!(protected, "{}", path.display());
+        assert_eq!(sids, vec![expected_sid.clone()], "{}", path.display());
+    }
     std::fs::remove_dir_all(d).unwrap();
 }
 
@@ -666,6 +702,37 @@ fn postgres() {
             KekEncryptor::new([12; 32]),
         )
         .application_name("rustdp-postgres-test")
+        .build()
+        .unwrap()
+        .create_protector("p")
+    };
+    let token = make().protect(b"v").unwrap();
+    assert_eq!(make().unprotect(&token).unwrap(), b"v");
+}
+
+/// Needs a TLS-enabled server and its CA certificate:
+/// `DP_POSTGRES_TLS_URL=postgres://postgres:postgres@localhost:5433/postgres?sslmode=require`
+/// `DP_POSTGRES_TLS_CA=/path/to/server.crt`
+#[cfg(feature = "postgres")]
+#[test]
+fn postgres_tls() {
+    let Ok(url) = std::env::var("DP_POSTGRES_TLS_URL") else {
+        return;
+    };
+    let Ok(ca) = std::env::var("DP_POSTGRES_TLS_CA") else {
+        return;
+    };
+    let make = || {
+        let cert = native_tls::Certificate::from_pem(&std::fs::read(&ca).unwrap()).unwrap();
+        let connector = native_tls::TlsConnector::builder()
+            .add_root_certificate(cert)
+            .build()
+            .unwrap();
+        DataProtectionProvider::builder(
+            PostgresRepository::with_tls_connector(&url, connector).unwrap(),
+            KekEncryptor::new([13; 32]),
+        )
+        .application_name("rustdp-postgres-tls-test")
         .build()
         .unwrap()
         .create_protector("p")

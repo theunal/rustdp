@@ -35,10 +35,12 @@ provider.key_manager().revoke_all("anahtar sizdi")?;
 - **Anahtar şifreleyiciler:** `KekEncryptor`, `CertificateEncryptor`
   (PEM ve `.from_pkcs12` / `.from_pkcs12_file`), Windows DPAPI (`DpapiEncryptor`),
   Windows DPAPI-NG (`DpapiNgEncryptor`, `dpapi-ng` özelliği).
-- **Depolar:** `MemoryRepository`, `FileRepository` (Windows'ta dizin ve kayıt
-  dosyaları geçerli kullanıcıya özel ACL ile korunur), `SqliteRepository`,
-  `RedisRepository`, `PostgresRepository`. Ağır bulut SDK'ları ayrı crate'lerde
-  `KeyRepository` / `KeyEncryptor` olarak uygulanabilir.
+- **Depolar:** `MemoryRepository`, `FileRepository` (Windows'ta dizin, yeni ve
+  önceden var olan kayıt dosyaları geçerli kullanıcıya özel ACL ile korunur),
+  `SqliteRepository`, `RedisRepository`, `PostgresRepository` (URL'deki
+  `sslmode` ile TLS; özel CA/mTLS için `PostgresRepository::with_tls_connector`).
+  Ağır bulut SDK'ları ayrı crate'lerde `KeyRepository` / `KeyEncryptor` olarak
+  uygulanabilir.
 - **Web yardımcıları:** `ProtectedCookie` ve `ProtectedCookie::with_options`
   (`SameSite`, `Secure`, `HttpOnly`, `Path`, `Domain`, `Max-Age`); `Path` ve
   `Domain` başlık enjeksiyonuna karşı doğrulanır. Varsayılan öznitelikler
@@ -65,6 +67,7 @@ provider.key_manager().revoke_all("anahtar sizdi")?;
 ```
 cargo test --features sqlite,redis,certificate,postgres,dpapi,dpapi-ng
 # redis için DP_REDIS_URL, PostgreSQL için DP_POSTGRES_URL
+# PostgreSQL TLS testi için DP_POSTGRES_TLS_URL ve DP_POSTGRES_TLS_CA
 cargo bench
 cargo audit
 cargo +nightly fuzz run untrusted

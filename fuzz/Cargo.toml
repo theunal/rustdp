@@ -9,7 +9,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-dp = { path = ".." }
+dp = { path = "..", package = "rustdp" }
 
 [[bin]]
 name = "untrusted"

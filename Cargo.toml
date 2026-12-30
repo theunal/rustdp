@@ -9,7 +9,7 @@ description = "ASP.NET Core Data Protection style encryption with a managed key 
 default = []
 sqlite = ["dep:rusqlite"]
 redis = ["dep:redis"]
-postgres = ["dep:postgres"]
+postgres = ["dep:postgres", "dep:postgres-native-tls", "dep:native-tls"]
 certificate = ["dep:rsa", "dep:x509-cert", "dep:p12-keystore", "getrandom/sys_rng"]
 dpapi = []
 dpapi-ng = []
@@ -31,6 +31,8 @@ zeroize = "1.9.2"
 rusqlite = { version = "0.44", features = ["bundled"], optional = true }
 redis = { version = "1.8.6", optional = true }
 postgres = { version = "0.19.15", optional = true }
+postgres-native-tls = { version = "0.5.3", optional = true }
+native-tls = { version = "0.2", optional = true }
 rsa = { version = "0.10", optional = true }
 x509-cert = { version = "0.3.2", optional = true }
 p12-keystore = { version = "0.4.4", optional = true }

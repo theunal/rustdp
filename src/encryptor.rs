@@ -102,8 +102,8 @@ impl CertificateEncryptor {
     }
 
     pub fn from_pem_file(
-        certificate: impl AsRef<Path>,
-        private_key: impl AsRef<Path>,
+        certificate: impl AsRef<std::path::Path>,
+        private_key: impl AsRef<std::path::Path>,
     ) -> Result<Self> {
         let cert = std::fs::read_to_string(certificate)?;
         let key = std::fs::read_to_string(private_key)?;
@@ -143,7 +143,7 @@ impl CertificateEncryptor {
         Self::from_der_parts(cert.as_der(), chain.key().as_der())
     }
 
-    pub fn from_pkcs12_file(path: impl AsRef<Path>, password: &str) -> Result<Self> {
+    pub fn from_pkcs12_file(path: impl AsRef<std::path::Path>, password: &str) -> Result<Self> {
         let bytes = std::fs::read(path)?;
         Self::from_pkcs12(&bytes, password)
     }
