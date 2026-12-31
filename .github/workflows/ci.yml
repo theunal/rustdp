@@ -1,14 +1,11 @@
 name: CI
 
 # Single workflow for checks and releases:
-# - pull_request / manual run: checks only
 # - push of a v* tag: checks, then publishes to crates.io
 on:
-  pull_request:
   push:
     tags:
       - "v*"
-  workflow_dispatch:
 
 permissions:
   contents: read
