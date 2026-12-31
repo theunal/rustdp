@@ -157,10 +157,19 @@ Durumlar: `[x]` tamam, `[~]` kısmi / bilinçli sınırlı, `[ ]` yok, `[–]` k
 - [x] Windows'ta DPAPI/DPAPI-NG ve dosya ACL testleri (CI'da `windows-latest` job'u)
 - [x] Fuzz hedefi (`fuzz/fuzz_targets/untrusted.rs`) ve derlenebilir `fuzz` manifest'i
 - [x] Kapsamlı birim/entegrasyon/dayanıklılık testleri (44 test, tüm özelliklerle)
-- [x] CI: fmt, clippy `-D warnings`, testler, MSRV, Windows testleri, Redis + PostgreSQL servisleri, TLS'li PostgreSQL job'u
-- [ ] `cargo audit` / tedarik zinciri otomasyonunun CI'ya eklenmesi
+- [x] CI: yalnızca `v*` tag push'unda çalışır; fmt, clippy `-D warnings`, testler, MSRV, Windows testleri, Redis + PostgreSQL servisleri, TLS'li PostgreSQL job'u
+- [ ] `cargo audit` / `cargo deny` / `cargo machete` tedarik zinciri otomasyonunun CI'ya eklenmesi
 
-## 10. Test ve doğrulama özeti
+## 10. Paketleme ve yayın
+
+- [x] Crate metadatası: `description`, `repository`, `documentation`, `readme`, `license`, `keywords`, `categories`
+- [x] `LICENSE-MIT` ve `LICENSE-APACHE` dosyaları (`MIT OR Apache-2.0`)
+- [x] `verify-release` job'u: tag sürümü ile `Cargo.toml` sürümünün eşleşmesi ve `cargo package --locked` doğrulaması
+- [x] `publish` job'u: `CARGO_REGISTRY_TOKEN` ile crates.io yayını
+- [x] `v0.2.0` yayınlandı (tag push → testler → verify-release → publish başarılı)
+- [x] Tag dışındaki push/pull request/manual tetiklemeler devre dışı; workflow yalnızca tag push'uyla çalışır
+
+## 11. Test ve doğrulama özeti
 
 - [x] Tüm yerleşik algoritmaların roundtrip + tamper/truncation testleri
 - [x] AES-CBC bilinen cevap vektörleri (NIST)
@@ -178,7 +187,7 @@ Durumlar: `[x]` tamam, `[~]` kısmi / bilinçli sınırlı, `[ ]` yok, `[–]` k
 
 ## Özet
 
-**Tamamlanan çekirdek parite:** veri koruyucu API'leri, amaç izolasyonu, süreli koruma, genişletilmiş algoritma seti, custom algoritma, anahtar yaşam döngüsü, otomatik rotasyon, revizyon/uyandırma, escrow, iptal tarihleri, dosya/SQLite/Redis/PostgreSQL depoları, KEK/sertifika/DPAPI/DPAPI-NG encryptor'ları, temel cookie seçenekleri ve antiforgery.
+**Tamamlanan çekirdek parite:** veri koruyucu API'leri, amaç izolasyonu, süreli koruma, genişletilmiş algoritma seti, custom algoritma, anahtar yaşam döngüsü, otomatik rotasyon, revizyon/uyandırma, escrow, iptal tarihleri, dosya/SQLite/Redis/PostgreSQL depoları, KEK/sertifika/DPAPI/DPAPI-NG encryptor'ları, temel cookie seçenekleri ve antiforgery. Paketleme, lisans metadatası, tag bazlı CI ve crates.io yayın akışı tamamlandı; `v0.2.0` yayınlandı.
 
 **Bilinçli olarak eksik bırakılanlar:** .NET wire/XML format uyumu, bulut SDK'ları, tam ASP.NET Core web/middleware paritesi, DI/IOptions entegrasyonu.
 
