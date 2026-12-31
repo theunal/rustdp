@@ -157,9 +157,9 @@ Durumlar: `[x]` tamam, `[~]` kısmi / bilinçli sınırlı, `[ ]` yok, `[–]` k
 - [x] Rastgelelik için OS RNG (`getrandom`)
 - [x] Fail-closed kayıt doğrulama ve bilinmeyen algoritma davranışı
 - [x] Windows'ta DPAPI/DPAPI-NG ve dosya ACL testleri (CI'da `windows-latest` job'u)
-- [x] Fuzz hedefi (`fuzz/fuzz_targets/untrusted.rs`) ve derlenebilir `fuzz` manifest'i
-- [x] Kapsamlı birim/entegrasyon/dayanıklılık testleri (59 test, tüm özelliklerle)
-- [x] CI: yalnızca `v*` tag push'unda çalışır; fmt, clippy `-D warnings`, testler, MSRV, Windows testleri (gerçek Redis sunucusuyla), Redis + PostgreSQL servisleri, TLS'li Redis (özel CA + mTLS) ve PostgreSQL job'ları, tedarik zinciri job'u
+- [x] Fuzz hedefi (`fuzz/fuzz_targets/untrusted.rs`), derlenebilir `fuzz` manifest'i ve CI'da nightly + `cargo-fuzz` ile 30 saniyelik fuzz smoke job'u
+- [x] Kapsamlı birim/entegrasyon/dayanıklılık testleri (68 test, tüm özelliklerle)
+- [x] CI: branch push'ları, PR'lar ve `v*` tag push'unda çalışır (release/publish yalnızca tag'de); fmt, clippy `-D warnings`, testler (tüm, varsayılan ve tek/çoklu özellik kombinasyonları), benchmark smoke (`cargo bench -- --test`), MSRV, Windows testleri (gerçek Redis sunucusuyla), Redis + PostgreSQL servisleri, TLS'li Redis (özel CA + mTLS) ve PostgreSQL job'ları, fuzz smoke, tedarik zinciri job'u; sunucu testleri CI'da eksik ortam değişkeninde sessizce atlanmaz
 - [x] Tedarik zinciri otomasyonu: CI'da `cargo audit`, `cargo deny check` (`deny.toml`: advisory, lisans, ban, kaynak politikaları; Linux x64/arm64 + Windows hedefleri, tüm özellikler) ve `cargo machete`; `verify-release` bu job'a bağlı
 
 ## 10. Paketleme ve yayın
@@ -171,33 +171,38 @@ Durumlar: `[x]` tamam, `[~]` kısmi / bilinçli sınırlı, `[ ]` yok, `[–]` k
 - [x] `v0.2.0` yayınlandı (tag push → testler → verify-release → publish başarılı)
 - [x] `v0.3.0` yayınlandı (GUID key id, dış `KeyResolver`, dosya/DB escrow sink'leri, tedarik zinciri kontrolleri)
 - [x] `v0.4.0` yayınlandı (Redis TLS/özel CA/mTLS, Windows Redis CI, Redis TLS job'u ve genişletilmiş Redis test kapsamı)
-- [x] Tag dışındaki push/pull request/manual tetiklemeler devre dışı; workflow yalnızca tag push'uyla çalışır
+- [x] `v0.4.1` hazırlandı (Redis `#insecure` reddi, kapsamlı test/CI genişletmesi, özellik matrisi, benchmark/fuzz smoke ve Redis test temizliği)
+- [x] CI branch push'ları ve pull request'lerde de çalışır; `verify-release` ve `publish` job'ları yalnızca `v*` tag push'unda tetiklenir
 
 ## 11. Test ve doğrulama özeti
 
 - [x] Tüm yerleşik algoritmaların roundtrip + tamper/truncation testleri
-- [x] AES-CBC bilinen cevap vektörleri (NIST)
+- [x] Bağımsız bilinen cevap vektörleri: AES-CBC (NIST), AES-128/192/256-GCM, ChaCha20-Poly1305 ve CBC-HMAC-SHA256/SHA512 (tüm anahtar boyları)
 - [x] CBC-HMAC AAD bağlaması ve tek bit hata testleri
 - [x] Custom algoritma kayıt/restart/missing fail-closed testleri
 - [x] Escrow içeriği, ham anahtar eşleşmesi ve hata davranışı testleri
-- [x] Dosya/SQLite escrow sink testleri (JSON/satır içeriği, ham secret, duplicate reddi); PostgreSQL escrow ve TLS testleri (ortam değişkeni varsa; CI'da çalışır)
-- [x] Revocation tarihleri, restart kalıcılığı, `revoke_all_before` testleri
+- [x] Dosya/SQLite escrow sink testleri (JSON/satır içeriği, ham secret, duplicate reddi, geçersiz yol ve 1970 öncesi tarih reddi); PostgreSQL escrow ve TLS testleri (ortam değişkeni varsa; CI'da çalışır)
+- [x] Revocation tarihleri, restart kalıcılığı, `revoke_all_before` testleri (1970 öncesi tarih reddi dahil)
 - [x] Revision / `wait_for_change` / başka örnekten `refresh` testleri
-- [x] Cookie seçenekleri, injection doğrulaması, parçalı cookie testleri
+- [x] Cookie seçenekleri, injection doğrulaması, parçalı cookie testleri; bozuk/tamper edilmiş/süresi dolmuş cookie ve antiforgery token hata testleri, yanlış purpose/alt alan ve yanlış anahtar halkası reddi
 - [x] PFX/PEM sertifika ve dosya yardımcıları testleri
 - [x] DPAPI-NG ve Windows ACL testleri (Windows)
 - [x] Redis ve PostgreSQL entegrasyon testleri (ortam değişkeni varsa; CI'da çalışır)
-- [x] Redis kapsam testleri: roundtrip/izolasyon/fail-closed, depo store/load/üzerine yazma/hata dönüşümü, iptal yayılımı ve kalıcılığı, rotasyon/refresh/`wait_for_change`, eşzamanlı örneklerle rotasyon
-- [x] Redis TLS bağlantı testleri: özel CA, sistem güven deposunun self-signed sertifikayı reddi, geçersiz PEM ve mTLS istemci sertifikası (CI'da kendinden imzalı sertifikalı Redis container'larıyla çalışır)
-- [x] PostgreSQL TLS bağlantı testi (CI'da kendinden imzalı sertifikalı PostgreSQL container'ıyla çalışır)
+- [x] Redis kapsam testleri: roundtrip/izolasyon/fail-closed, depo store/load/üzerine yazma/hata dönüşümü, iptal yayılımı ve kalıcılığı, rotasyon/refresh/`wait_for_change`, eşzamanlı örneklerle rotasyon; test hash'leri panic dahil RAII (`Drop`) temizliğiyle silinir ve temizlik hatası sessizce yutulmaz
+- [x] Redis TLS bağlantı testleri: özel CA, sistem güven deposunun self-signed sertifikayı reddi, geçersiz PEM, `#insecure` reddi, `redis://` şemasının TLS sertifikalarıyla reddi ve mTLS istemci sertifikası (CI'da kendinden imzalı sertifikalı Redis container'larıyla çalışır)
+- [x] PostgreSQL TLS bağlantı testi ve negatif TLS testleri: özel CA ile bağlantı, sistem güven deposu/CA'sız bağlantının self-signed sunucuyu reddi, geçersiz URL yapılandırması (CI'da kendinden imzalı sertifikalı PostgreSQL container'ıyla çalışır)
+- [x] Depolama hata yolları: `FileRepository` eksik dizin/okunamayan kayıt/rename IO hataları, `SqliteRepository` ve `SqliteEscrowSink` geçersiz yol/bozuk DB/kilitli DB hataları; Windows'ta escrow dizini ve dosyalarının ACL sertleştirmesi
+- [x] Özellik matrisi: `--no-default-features`, tek özellikler (`sqlite`, `redis`, `certificate`, `postgres`, `dpapi`+`dpapi-ng`) ve kombinasyonlar (`sqlite`+`redis`, `postgres`+`certificate`) CI'da test/derleme ile doğrulanır; varsayılan özellik testi ayrı adımda çalışır
+- [x] Benchmark smoke: `benches/protect.rs` CI'da `cargo bench --bench protect -- --test` ile derlenip bir kez çalıştırılır
+- [x] Fuzz smoke: `untrusted` hedefi CI'da nightly toolchain ve `cargo-fuzz` ile 30 saniye çalıştırılır
 - [x] Dayanıklılık: kesinti, stale cache, eşzamanlı rotasyon, bozuk kayıt, iptal yayılımı
 - [x] .NET GUID byte düzeni/formatlama testleri, yeni UUID v4 kimlikler ve eski Base64 key/revocation uyumluluğu
-- [x] Harici `KeyResolver` testleri (token çözme, cache yok, yerel öncelik, eksik/hatalı/revoked/geçersiz anahtar)
+- [x] Harici `KeyResolver` testleri (token çözme, cache yok, yerel öncelik, eksik/hatalı/revoked/geçersiz anahtar, 1970 öncesi tarih reddi, custom algoritma aktarımı, expired/henüz aktif olmayan anahtar pencere davranışı, `dangerous_unprotect(false)` reddi)
 - [x] Tedarik zinciri doğrulaması: `cargo audit`, `cargo deny check` ve `cargo machete` yerel olarak temiz; `Cargo.lock` repoya dahil edildi
 
 ## Özet
 
-**Tamamlanan çekirdek parite:** veri koruyucu API'leri, amaç izolasyonu, süreli koruma, genişletilmiş algoritma seti, custom algoritma, anahtar yaşam döngüsü, otomatik rotasyon, revizyon/uyandırma, escrow (dosya/SQLite/PostgreSQL sink'leri), dış `KeyResolver`, iptal tarihleri, dosya/SQLite/Redis/PostgreSQL depoları, KEK/sertifika/DPAPI/DPAPI-NG encryptor'ları, temel cookie seçenekleri ve antiforgery. Paketleme, lisans metadatası, tag bazlı CI ve crates.io yayın akışı tamamlandı; `v0.4.0` yayınlandı.
+**Tamamlanan çekirdek parite:** veri koruyucu API'leri, amaç izolasyonu, süreli koruma, genişletilmiş algoritma seti, custom algoritma, anahtar yaşam döngüsü, otomatik rotasyon, revizyon/uyandırma, escrow (dosya/SQLite/PostgreSQL sink'leri), dış `KeyResolver`, iptal tarihleri, dosya/SQLite/Redis/PostgreSQL depoları, KEK/sertifika/DPAPI/DPAPI-NG encryptor'ları, temel cookie seçenekleri ve antiforgery. Paketleme, lisans metadatası, branch/PR/tag CI, özellik matrisi, benchmark/fuzz smoke ve crates.io yayın akışı tamamlandı; `v0.4.0` yayınlandı, `v0.4.1` tag'i oluşturuldu.
 
 **Bilinçli olarak eksik bırakılanlar:** .NET wire/XML format uyumu, bulut SDK'ları, tam ASP.NET Core web/middleware paritesi, DI/IOptions entegrasyonu.
 

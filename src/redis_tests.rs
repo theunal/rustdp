@@ -12,8 +12,21 @@ use crate::{encryptor::KekEncryptor, repository::*, *};
 
 const DAY: Duration = Duration::from_secs(86_400);
 
+fn require_env(name: &str, marker: &str) -> Option<String> {
+    match env::var(name) {
+        Ok(value) => Some(value),
+        Err(_) => {
+            assert!(
+                env::var_os(marker).is_none(),
+                "{name} must be set when {marker} is enabled"
+            );
+            None
+        }
+    }
+}
+
 fn url() -> Option<String> {
-    env::var("DP_REDIS_URL").ok()
+    require_env("DP_REDIS_URL", "DP_TEST_REQUIRE_REDIS")
 }
 
 fn unique_hash() -> String {
@@ -29,24 +42,58 @@ fn provider(url: &str, hash: &str, kek: u8) -> DataProtectionProvider {
     .unwrap()
 }
 
-fn cleanup(url: &str, hash: &str) {
-    let Ok(client) = redis::Client::open(url) else {
-        return;
-    };
-    let Ok(mut conn) = client.get_connection() else {
-        return;
-    };
-    let _: redis::RedisResult<i64> = redis::cmd("DEL").arg(hash).query(&mut conn);
+fn delete_hash(client: &redis::Client, hash: &str) -> std::result::Result<(), String> {
+    let mut conn = client
+        .get_connection_with_timeout(Duration::from_secs(5))
+        .map_err(|error| error.to_string())?;
+    let _: i64 = redis::cmd("DEL")
+        .arg(hash)
+        .query(&mut conn)
+        .map_err(|error| error.to_string())?;
+    Ok(())
 }
 
-fn cleanup_tls(url: &str, hash: &str, certificates: RedisTlsCertificates) {
-    let Ok(client) = redis::Client::build_with_tls(url, certificates) else {
-        return;
-    };
-    let Ok(mut conn) = client.get_connection() else {
-        return;
-    };
-    let _: redis::RedisResult<i64> = redis::cmd("DEL").arg(hash).query(&mut conn);
+/// Deletes the test hash at scope exit, including when a test panics.
+struct RedisCleanup {
+    client: Option<redis::Client>,
+    hash: String,
+}
+
+impl RedisCleanup {
+    fn new(url: &str, hash: &str) -> Self {
+        Self {
+            client: Some(redis::Client::open(url).expect("test Redis URL must open")),
+            hash: hash.to_owned(),
+        }
+    }
+
+    fn with_tls(url: &str, hash: &str, certificates: RedisTlsCertificates) -> Self {
+        Self {
+            client: Some(
+                redis::Client::build_with_tls(url, certificates)
+                    .expect("test Redis TLS client must build"),
+            ),
+            hash: hash.to_owned(),
+        }
+    }
+}
+
+impl Drop for RedisCleanup {
+    fn drop(&mut self) {
+        let Some(client) = self.client.take() else {
+            return;
+        };
+        if let Err(error) = delete_hash(&client, &self.hash) {
+            if std::thread::panicking() {
+                eprintln!(
+                    "warning: Redis test cleanup failed for {}: {error}",
+                    self.hash
+                );
+            } else {
+                panic!("Redis test cleanup failed for {}: {error}", self.hash);
+            }
+        }
+    }
 }
 
 #[test]
@@ -56,6 +103,8 @@ fn redis_roundtrip_isolation_and_fail_closed() {
     };
     let hash = unique_hash();
     let other = unique_hash();
+    let _cleanup = RedisCleanup::new(&url, &hash);
+    let _cleanup_other = RedisCleanup::new(&url, &other);
 
     let a = provider(&url, &hash, 5);
     let token = a.create_protector("p").protect(b"v").unwrap();
@@ -74,9 +123,6 @@ fn redis_roundtrip_isolation_and_fail_closed() {
     // A different Redis hash is a separate key ring.
     let isolated = provider(&url, &other, 5);
     assert!(isolated.create_protector("p").unprotect(&token).is_err());
-
-    cleanup(&url, &hash);
-    cleanup(&url, &other);
 }
 
 #[test]
@@ -85,6 +131,7 @@ fn redis_repository_store_load_overwrite_and_errors() {
         return;
     };
     let hash = unique_hash();
+    let _cleanup = RedisCleanup::new(&url, &hash);
     let repo = RedisRepository::new(&url, &hash).unwrap();
     assert!(repo.load().unwrap().is_empty());
 
@@ -106,8 +153,6 @@ fn redis_repository_store_load_overwrite_and_errors() {
         Err(Error::Storage(_))
     ));
     assert!(RedisRepository::new("not a redis url", &hash).is_err());
-
-    cleanup(&url, &hash);
 }
 
 #[test]
@@ -116,6 +161,7 @@ fn redis_revocation_propagates_and_persists() {
         return;
     };
     let hash = unique_hash();
+    let _cleanup = RedisCleanup::new(&url, &hash);
     let a = provider(&url, &hash, 12);
     let b = provider(&url, &hash, 12);
     let sa = a.create_protector("p");
@@ -139,8 +185,6 @@ fn redis_revocation_propagates_and_persists() {
     // One key record plus one revocation record.
     let records = RedisRepository::new(&url, &hash).unwrap().load().unwrap();
     assert_eq!(records.len(), 2);
-
-    cleanup(&url, &hash);
 }
 
 #[test]
@@ -149,6 +193,7 @@ fn redis_rotation_refresh_and_wait_for_change() {
         return;
     };
     let hash = unique_hash();
+    let _cleanup = RedisCleanup::new(&url, &hash);
     let now = Arc::new(AtomicU64::new(1_000_000));
     let make = |clock: Arc<AtomicU64>| {
         let mut builder = DataProtectionProvider::builder(
@@ -202,8 +247,6 @@ fn redis_rotation_refresh_and_wait_for_change() {
     let old = sa.dangerous_unprotect(&first, false).unwrap();
     assert!(old.requires_migration && !old.was_revoked);
     assert_eq!(old.data, b"v1");
-
-    cleanup(&url, &hash);
 }
 
 #[test]
@@ -212,6 +255,7 @@ fn redis_concurrent_instances_rotate() {
         return;
     };
     let hash = unique_hash();
+    let _cleanup = RedisCleanup::new(&url, &hash);
     let now = Arc::new(AtomicU64::new(1_000_000));
     let providers: Vec<_> = (0..2)
         .map(|_| {
@@ -255,16 +299,65 @@ fn redis_concurrent_instances_rotate() {
         "unexpected key count {}",
         records.len()
     );
+}
 
-    cleanup(&url, &hash);
+#[test]
+fn redis_tls_invalid_configuration_is_rejected() {
+    let hash = unique_hash();
+
+    // The redis crate's #insecure fragment disables certificate verification.
+    assert!(matches!(
+        RedisRepository::new("rediss://127.0.0.1:6380/#insecure", &hash),
+        Err(Error::Config(_))
+    ));
+    assert!(matches!(
+        RedisRepository::with_tls_certificates(
+            "rediss://127.0.0.1:6380/#insecure",
+            &hash,
+            RedisTlsCertificates {
+                root_cert: None,
+                client_tls: None,
+            },
+        ),
+        Err(Error::Config(_))
+    ));
+
+    // Caller-supplied certificates require the rediss:// scheme.
+    assert!(matches!(
+        RedisRepository::with_tls_certificates(
+            "redis://127.0.0.1:6379",
+            &hash,
+            RedisTlsCertificates {
+                root_cert: None,
+                client_tls: None,
+            },
+        ),
+        Err(Error::Storage(_))
+    ));
+
+    // Malformed client certificate/key PEM is rejected when the client is built.
+    assert!(matches!(
+        RedisRepository::with_tls_certificates(
+            "rediss://127.0.0.1:6380",
+            &hash,
+            RedisTlsCertificates {
+                root_cert: None,
+                client_tls: Some(RedisClientTlsConfig {
+                    client_cert: b"not a certificate".to_vec(),
+                    client_key: b"not a key".to_vec(),
+                }),
+            },
+        ),
+        Err(Error::Storage(_))
+    ));
 }
 
 #[test]
 fn redis_tls_custom_ca_and_system_root_rejection() {
-    let Ok(url) = env::var("DP_REDIS_TLS_URL") else {
+    let Some(url) = require_env("DP_REDIS_TLS_URL", "DP_TEST_REQUIRE_REDIS_TLS") else {
         return;
     };
-    let Ok(ca) = env::var("DP_REDIS_TLS_CA") else {
+    let Some(ca) = require_env("DP_REDIS_TLS_CA", "DP_TEST_REQUIRE_REDIS_TLS") else {
         return;
     };
     let hash = unique_hash();
@@ -272,6 +365,7 @@ fn redis_tls_custom_ca_and_system_root_rejection() {
         root_cert: Some(fs::read(&ca).unwrap()),
         client_tls: None,
     };
+    let _cleanup = RedisCleanup::with_tls(&url, &hash, certs());
     let make = || {
         DataProtectionProvider::builder(
             RedisRepository::with_tls_certificates(&url, &hash, certs()).unwrap(),
@@ -310,22 +404,20 @@ fn redis_tls_custom_ca_and_system_root_rejection() {
         },
     );
     assert!(matches!(bad, Err(Error::Storage(_))));
-
-    cleanup_tls(&url, &hash, certs());
 }
 
 #[test]
 fn redis_tls_client_certificate() {
-    let Ok(url) = env::var("DP_REDIS_MTLS_URL") else {
+    let Some(url) = require_env("DP_REDIS_MTLS_URL", "DP_TEST_REQUIRE_REDIS_TLS") else {
         return;
     };
-    let Ok(ca) = env::var("DP_REDIS_TLS_CA") else {
+    let Some(ca) = require_env("DP_REDIS_TLS_CA", "DP_TEST_REQUIRE_REDIS_TLS") else {
         return;
     };
-    let Ok(cert) = env::var("DP_REDIS_MTLS_CERT") else {
+    let Some(cert) = require_env("DP_REDIS_MTLS_CERT", "DP_TEST_REQUIRE_REDIS_TLS") else {
         return;
     };
-    let Ok(key) = env::var("DP_REDIS_MTLS_KEY") else {
+    let Some(key) = require_env("DP_REDIS_MTLS_KEY", "DP_TEST_REQUIRE_REDIS_TLS") else {
         return;
     };
     let hash = unique_hash();
@@ -336,6 +428,7 @@ fn redis_tls_client_certificate() {
             client_key: fs::read(&key).unwrap(),
         }),
     };
+    let _cleanup = RedisCleanup::with_tls(&url, &hash, certs());
 
     let repo = RedisRepository::with_tls_certificates(&url, &hash, certs()).unwrap();
     let provider = DataProtectionProvider::builder(repo, KekEncryptor::new([19; 32]))
@@ -360,6 +453,4 @@ fn redis_tls_client_certificate() {
             .build()
             .is_err()
     );
-
-    cleanup_tls(&url, &hash, certs());
 }

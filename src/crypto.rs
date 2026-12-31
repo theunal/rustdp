@@ -368,6 +368,186 @@ mod tests {
     }
 
     #[test]
+    fn aead_known_answer_vectors() {
+        let plain = hex(PLAINTEXT);
+        let nonce = hex("000102030405060708090a0b");
+        let aad = b"dp-kat-aad-v1";
+        let cases = [
+            (
+                Algorithm::Aes128Gcm,
+                "000102030405060708090a0b0c0d0e0f",
+                "f8ad192c485b68c2a2ef1f9b45306722\
+                 1d0b90b14dee516a78969e8151eb2c3d\
+                 b56cc7b157dc53f2a50fc8feda83857d\
+                 3a0030b5dbc8ad6c836533a94c2021f4\
+                 11954953ee75a700b57ba68cc83f8767",
+            ),
+            (
+                Algorithm::Aes192Gcm,
+                "000102030405060708090a0b0c0d0e0f1011121314151617",
+                "8d389c79b7f95698390ea2938c3acb5a\
+                 a0b2b95c26a2fa22e1e804948839af0d\
+                 e7bceb37b900e91a165cd07d6e982e87\
+                 8845fe21590e55fdef0f96d43ec24117\
+                 920bf454d3c7853d7c5d84f192e66221",
+            ),
+            (
+                Algorithm::Aes256Gcm,
+                "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+                "2cc368f9eba55d8d647ce99ac27a6f47\
+                 2dfb0d63ee78f3e0a6d08a2958c68ee3\
+                 31d8b2ba0c9df689915fbef4928d7ad7\
+                 18c644c8859938cd92bc6b62fe8fc2fe\
+                 b1b833dfd7fa0a86024d16442bfc5fc4",
+            ),
+            (
+                Algorithm::ChaCha20Poly1305,
+                "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+                "e23ab6e207573ad65ebe41e2eb8e1949\
+                 675d38b04f77012578204069306f286d\
+                 dc4830b545425589d2c9b7c17f9eddcc\
+                 881b8d312267238cbf93987c7623a9c6\
+                 44705ae0476ed79f5d86cb10ab4d3368",
+            ),
+        ];
+        for (alg, key_hex, ct_hex) in cases {
+            let key = hex(key_hex);
+            let expected = hex(ct_hex);
+            let body = seal(&alg, None, &key, &nonce, &plain, aad).unwrap();
+            assert_eq!(body, expected, "{alg:?}");
+            assert_eq!(
+                open(&alg, None, &key, &nonce, &body, aad).unwrap(),
+                plain,
+                "{alg:?}"
+            );
+            assert!(open(&alg, None, &key, &nonce, &body, b"other").is_err());
+            let mut bad = body;
+            bad[0] ^= 1;
+            assert!(open(&alg, None, &key, &nonce, &bad, aad).is_err());
+        }
+    }
+
+    #[test]
+    fn cbc_hmac_known_answer_vectors() {
+        let plain = hex(PLAINTEXT);
+        let aad = b"dp-kat-aad-v1";
+        let cases = [
+            (
+                Algorithm::Aes128CbcHmacSha256,
+                "000102030405060708090a0b0c0d0e0f\
+                 404142434445464748494a4b4c4d4e4f\
+                 505152535455565758595a5b5c5d5e5f",
+                "000102030405060708090a0b0c0d0e0f\
+                 e4ef93eb8ef9a7424709f8eaa953450e\
+                 e74718c9bf0a2a6dccc406d686f4fce8\
+                 2cec404f561810eea21c9729bbcd9996\
+                 9e80531c21910ec6e6e39041dc962e04\
+                 2307c6d7dfd1f7c0596dae2b015450c7\
+                 cb555d8cba13347a07e4d39640d1f2d1\
+                 a331d3dd63109e66c3bc55ef4f9081eb",
+            ),
+            (
+                Algorithm::Aes192CbcHmacSha256,
+                "000102030405060708090a0b0c0d0e0f\
+                 1011121314151617\
+                 404142434445464748494a4b4c4d4e4f\
+                 505152535455565758595a5b5c5d5e5f",
+                "000102030405060708090a0b0c0d0e0f\
+                 0a7dcc14ce84209df6bc5d260c117faf\
+                 270663f7527e794f43d0e825051b3917\
+                 fae443553ef8257e508212b66a3be112\
+                 f8a796f687ee9c4f7c718db99217f120\
+                 445903a7988ddb8da4d75412b9ed8838\
+                 3c127a21c688af19965dc379c27f17b6\
+                 b7da3b36f1f90d4178e5e218b026b781",
+            ),
+            (
+                Algorithm::Aes256CbcHmacSha256,
+                "000102030405060708090a0b0c0d0e0f\
+                 101112131415161718191a1b1c1d1e1f\
+                 404142434445464748494a4b4c4d4e4f\
+                 505152535455565758595a5b5c5d5e5f",
+                "000102030405060708090a0b0c0d0e0f\
+                 e07836277c862d6e5be37b990bd2d641\
+                 a1ec519933e6a93ae5cfd01d9d4f3148\
+                 71a6d08e56dd29909ff96716daf06b06\
+                 b4f1fa03c6431d52aea70ac1d5dee199\
+                 d9274fe3d92a68434f3252e475513f09\
+                 6aa3bed38318f42d3815c171d7499725\
+                 012fb92b745bc9497525f5e353352815",
+            ),
+            (
+                Algorithm::Aes128CbcHmacSha512,
+                "000102030405060708090a0b0c0d0e0f\
+                 808182838485868788898a8b8c8d8e8f\
+                 909192939495969798999a9b9c9d9e9f\
+                 a0a1a2a3a4a5a6a7a8a9aaabacadaeaf\
+                 b0b1b2b3b4b5b6b7b8b9babbbcbdbebf",
+                "000102030405060708090a0b0c0d0e0f\
+                 e4ef93eb8ef9a7424709f8eaa953450e\
+                 e74718c9bf0a2a6dccc406d686f4fce8\
+                 2cec404f561810eea21c9729bbcd9996\
+                 9e80531c21910ec6e6e39041dc962e04\
+                 2307c6d7dfd1f7c0596dae2b015450c7\
+                 cc15b64c40172e917b698eaf3af88eea\
+                 881d8baa8188bb225e920e5aacc78e9b\
+                 ebf370fd23e253141dcc0f743ab1b6fa\
+                 d67e704ee3c3ca844878ff8dfbcc45ed",
+            ),
+            (
+                Algorithm::Aes192CbcHmacSha512,
+                "000102030405060708090a0b0c0d0e0f\
+                 1011121314151617\
+                 808182838485868788898a8b8c8d8e8f\
+                 909192939495969798999a9b9c9d9e9f\
+                 a0a1a2a3a4a5a6a7a8a9aaabacadaeaf\
+                 b0b1b2b3b4b5b6b7b8b9babbbcbdbebf",
+                "000102030405060708090a0b0c0d0e0f\
+                 0a7dcc14ce84209df6bc5d260c117faf\
+                 270663f7527e794f43d0e825051b3917\
+                 fae443553ef8257e508212b66a3be112\
+                 f8a796f687ee9c4f7c718db99217f120\
+                 445903a7988ddb8da4d75412b9ed8838\
+                 5cb3d71ca8dc19866e46b34198dcc9aa\
+                 3569c02618d8f85bdf1bdfcfbc483621\
+                 15b184b6ace83df8445fefe560d293e8\
+                 133765dc784741209c510b355111ac07",
+            ),
+            (
+                Algorithm::Aes256CbcHmacSha512,
+                "000102030405060708090a0b0c0d0e0f\
+                 101112131415161718191a1b1c1d1e1f\
+                 808182838485868788898a8b8c8d8e8f\
+                 909192939495969798999a9b9c9d9e9f\
+                 a0a1a2a3a4a5a6a7a8a9aaabacadaeaf\
+                 b0b1b2b3b4b5b6b7b8b9babbbcbdbebf",
+                "000102030405060708090a0b0c0d0e0f\
+                 e07836277c862d6e5be37b990bd2d641\
+                 a1ec519933e6a93ae5cfd01d9d4f3148\
+                 71a6d08e56dd29909ff96716daf06b06\
+                 b4f1fa03c6431d52aea70ac1d5dee199\
+                 d9274fe3d92a68434f3252e475513f09\
+                 b2d1c63db405c92a8cf0827e0fd749ef\
+                 18e8d1f9ac46648f7957e69b2dadaa5f\
+                 3a34363f9f06d137d722681915cc7c94\
+                 950ffc51c05189981830ce014fa91b27",
+            ),
+        ];
+        for (alg, key_hex, body_hex) in cases {
+            let key = hex(key_hex);
+            let body = hex(body_hex);
+            assert_eq!(
+                open(&alg, None, &key, &[], &body, aad).unwrap(),
+                plain,
+                "{alg:?}"
+            );
+            assert!(open(&alg, None, &key, &[], &body, b"other").is_err());
+            let sealed = seal(&alg, None, &key, &[], &plain, aad).unwrap();
+            assert_eq!(open(&alg, None, &key, &[], &sealed, aad).unwrap(), plain);
+        }
+    }
+
+    #[test]
     fn cbc_hmac_binds_aad_and_detects_tampering() {
         let key: Vec<u8> = (0..64u8).collect();
         for mac in [MacAlg::Sha256, MacAlg::Sha512] {

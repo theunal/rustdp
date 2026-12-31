@@ -36,13 +36,8 @@ where
     }
 }
 
-/// Creates a token in one provider and extracts the key needed to resolve it elsewhere.
-fn external_token(kek: [u8; 32]) -> (Vec<u8>, KeyId, ResolvedKey) {
-    let repo = Arc::new(MemoryRepository::default());
-    let source = DataProtectionProvider::builder(repo.clone(), KekEncryptor::new(kek))
-        .build()
-        .unwrap();
-    let token = source.create_protector("p").protect(b"external").unwrap();
+/// Extracts the key needed to resolve a token created in another provider.
+fn extract_external(repo: &MemoryRepository, kek: [u8; 32]) -> (KeyId, ResolvedKey) {
     let raw = repo.load().unwrap().remove(0);
     let signed: serde_json::Value = serde_json::from_str(&raw).unwrap();
     let body: serde_json::Value = serde_json::from_str(signed["body"].as_str().unwrap()).unwrap();
@@ -63,7 +58,6 @@ fn external_token(kek: [u8; 32]) -> (Vec<u8>, KeyId, ResolvedKey) {
         .to_vec();
     let to_time = |secs| UNIX_EPOCH + Duration::from_secs(secs);
     (
-        token,
         id,
         ResolvedKey::new(
             secret,
@@ -73,6 +67,17 @@ fn external_token(kek: [u8; 32]) -> (Vec<u8>, KeyId, ResolvedKey) {
             to_time(expires),
         ),
     )
+}
+
+/// Creates a token in one provider and extracts the key needed to resolve it elsewhere.
+fn external_token(kek: [u8; 32]) -> (Vec<u8>, KeyId, ResolvedKey) {
+    let repo = Arc::new(MemoryRepository::default());
+    let source = DataProtectionProvider::builder(repo.clone(), KekEncryptor::new(kek))
+        .build()
+        .unwrap();
+    let token = source.create_protector("p").protect(b"external").unwrap();
+    let (id, resolved) = extract_external(&repo, kek);
+    (token, id, resolved)
 }
 
 #[test]
@@ -402,6 +407,54 @@ fn file_escrow_sink_writes_secure_records_and_rejects_duplicates() {
     std::fs::remove_dir_all(d).unwrap();
 }
 
+#[test]
+fn escrow_sinks_reject_invalid_dates_and_paths() {
+    use crate::escrow::{FileEscrowSink, KeyEscrowSink};
+
+    let d = dir();
+    std::fs::create_dir_all(&d).unwrap();
+    let file = d.join("not-a-dir");
+    std::fs::write(&file, "x").unwrap();
+    assert!(FileEscrowSink::new(&file).is_err());
+
+    #[cfg(feature = "sqlite")]
+    {
+        assert!(matches!(
+            crate::escrow::SqliteEscrowSink::new(&d),
+            Err(Error::Storage(_))
+        ));
+        let missing = d.join("missing").join("escrow.db");
+        assert!(matches!(
+            crate::escrow::SqliteEscrowSink::new(&missing),
+            Err(Error::Storage(_))
+        ));
+    }
+
+    let secret = [1u8; 32];
+    let before_epoch = EscrowedKey {
+        id: [2; 16],
+        created: UNIX_EPOCH - Duration::from_secs(1),
+        activates: UNIX_EPOCH,
+        expires: UNIX_EPOCH + DAY,
+        algorithm: &Algorithm::Aes256Gcm,
+        secret: &secret,
+    };
+    let file_sink = FileEscrowSink::new(d.join("escrow")).unwrap();
+    assert!(matches!(
+        file_sink.store(&before_epoch),
+        Err(Error::Config(_))
+    ));
+    #[cfg(feature = "sqlite")]
+    {
+        let sqlite_sink = crate::escrow::SqliteEscrowSink::new(d.join("escrow.db")).unwrap();
+        assert!(matches!(
+            sqlite_sink.store(&before_epoch),
+            Err(Error::Config(_))
+        ));
+    }
+    std::fs::remove_dir_all(d).unwrap();
+}
+
 fn secs(t: SystemTime) -> u64 {
     t.duration_since(UNIX_EPOCH).unwrap().as_secs()
 }
@@ -456,6 +509,40 @@ fn sqlite_escrow_sink_stores_raw_keys_and_rejects_duplicates() {
 static POSTGRES_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 #[cfg(feature = "postgres")]
+fn postgres_env(name: &str, marker: &str) -> Option<String> {
+    match std::env::var(name) {
+        Ok(value) => Some(value),
+        Err(_) => {
+            assert!(
+                std::env::var_os(marker).is_none(),
+                "{name} must be set when {marker} is enabled"
+            );
+            None
+        }
+    }
+}
+
+#[cfg(feature = "postgres")]
+#[test]
+fn postgres_invalid_configuration_is_rejected() {
+    for bad in ["not a url", "postgres://user:pass@127.0.0.1:notaport/db"] {
+        assert!(matches!(
+            PostgresRepository::new(bad),
+            Err(Error::Storage(_))
+        ));
+        assert!(matches!(
+            crate::escrow::PostgresEscrowSink::new(bad),
+            Err(Error::Storage(_))
+        ));
+        let connector = native_tls::TlsConnector::builder().build().unwrap();
+        assert!(matches!(
+            PostgresRepository::with_tls_connector(bad, connector),
+            Err(Error::Storage(_))
+        ));
+    }
+}
+
+#[cfg(feature = "postgres")]
 fn reset_postgres(url: &str) {
     let mut client = postgres::Client::connect(url, postgres::NoTls).unwrap();
     client
@@ -467,7 +554,7 @@ fn reset_postgres(url: &str) {
 #[cfg(feature = "postgres")]
 #[test]
 fn postgres_escrow() {
-    let Ok(url) = std::env::var("DP_POSTGRES_URL") else {
+    let Some(url) = postgres_env("DP_POSTGRES_URL", "DP_TEST_REQUIRE_POSTGRES") else {
         return;
     };
     let _guard = POSTGRES_TEST_LOCK
@@ -532,10 +619,10 @@ fn postgres_escrow() {
 #[cfg(feature = "postgres")]
 #[test]
 fn postgres_tls_escrow() {
-    let Ok(url) = std::env::var("DP_POSTGRES_TLS_URL") else {
+    let Some(url) = postgres_env("DP_POSTGRES_TLS_URL", "DP_TEST_REQUIRE_POSTGRES_TLS") else {
         return;
     };
-    let Ok(ca) = std::env::var("DP_POSTGRES_TLS_CA") else {
+    let Some(ca) = postgres_env("DP_POSTGRES_TLS_CA", "DP_TEST_REQUIRE_POSTGRES_TLS") else {
         return;
     };
     let cert = native_tls::Certificate::from_pem(&std::fs::read(&ca).unwrap()).unwrap();
@@ -557,6 +644,10 @@ fn postgres_tls_escrow() {
     };
     sink.store(&key).unwrap();
     assert!(matches!(sink.store(&key), Err(Error::Storage(_))));
+
+    // Without the private CA the server certificate is rejected.
+    let no_ca = native_tls::TlsConnector::builder().build().unwrap();
+    assert!(crate::escrow::PostgresEscrowSink::with_tls_connector(&url, no_ca).is_err());
 }
 
 #[test]
@@ -610,6 +701,12 @@ fn revocation_dates_and_revoke_all_before() {
     assert_eq!(k3_info.revocation_reason.as_deref(), Some("leak"));
 
     // revoke_all still revokes keys created in the same second.
+    assert!(matches!(
+        p2.key_manager()
+            .revoke_all_before(UNIX_EPOCH - Duration::from_secs(1), "before epoch"),
+        Err(Error::Config(_))
+    ));
+
     now.store(base + 600, SeqCst);
     let k4 = p2
         .key_manager()
@@ -625,6 +722,19 @@ fn revocation_dates_and_revoke_all_before() {
         keys4.iter().find(|k| k.id == k4).unwrap().revoked_at,
         Some(at(base + 600))
     );
+
+    // An empty revocation reason is accepted and persisted for parity with callers
+    // that do not supply a reason.
+    now.store(base + 700, SeqCst);
+    let k5 = p2
+        .key_manager()
+        .create_key(at(base + 700), at(base + 10_700))
+        .unwrap();
+    p2.key_manager().revoke_key(k5, "").unwrap();
+    let keys5 = p2.key_manager().keys().unwrap();
+    let k5_info = keys5.iter().find(|k| k.id == k5).unwrap();
+    assert_eq!(k5_info.status, KeyStatus::Revoked);
+    assert_eq!(k5_info.revocation_reason.as_deref(), Some(""));
 }
 
 #[test]
@@ -940,6 +1050,32 @@ fn file_repository_restricts_windows_acl() {
         assert_eq!(sids, vec![expected_sid.clone()], "{}", path.display());
     }
     std::fs::remove_dir_all(d).unwrap();
+
+    // Escrow directory and records (including pre-existing files) get the same ACL.
+    let escrow_dir = dir();
+    std::fs::create_dir_all(&escrow_dir).unwrap();
+    std::fs::write(escrow_dir.join("old.json"), "record").unwrap();
+    let sink = crate::escrow::FileEscrowSink::new(&escrow_dir).unwrap();
+    let id: KeyId = random();
+    let now = SystemTime::now();
+    let secret = [3u8; 32];
+    let key = EscrowedKey {
+        id,
+        created: now - Duration::from_secs(60),
+        activates: now - Duration::from_secs(60),
+        expires: now + DAY * 30,
+        algorithm: &Algorithm::Aes256Gcm,
+        secret: &secret,
+    };
+    sink.store(&key).unwrap();
+    let escrow_file = escrow_dir.join(format!("escrow-{}.json", id.to_guid_string()));
+    for path in [escrow_dir.clone(), escrow_dir.join("old.json"), escrow_file] {
+        let (count, protected, sids) = inspect(&path);
+        assert_eq!(count, 1, "{}", path.display());
+        assert!(protected, "{}", path.display());
+        assert_eq!(sids, vec![expected_sid.clone()], "{}", path.display());
+    }
+    std::fs::remove_dir_all(escrow_dir).unwrap();
 }
 
 #[test]
@@ -1150,6 +1286,10 @@ fn key_resolver_missing_error_revoked_and_invalid_keys() {
         }))
     })));
     assert!(matches!(revoked.unprotect(&token), Err(Error::Revoked)));
+    assert!(matches!(
+        revoked.dangerous_unprotect(&token, false),
+        Err(Error::Revoked)
+    ));
     let unprotected = revoked.dangerous_unprotect(&token, true).unwrap();
     assert_eq!(unprotected.data, b"external");
     assert!(unprotected.was_revoked);
@@ -1185,13 +1325,108 @@ fn key_resolver_missing_error_revoked_and_invalid_keys() {
         bad_dates.unprotect(&token),
         Err(Error::Resolver(_))
     ));
+
+    let before_epoch = UNIX_EPOCH - Duration::from_secs(1);
+    let bad_created = make(Box::new(FnResolver(move |_: &KeyId| {
+        Ok(Some(ResolvedKey::new(
+            vec![1; 32],
+            Algorithm::Aes256Gcm,
+            before_epoch,
+            activates,
+            expires,
+        )))
+    })));
+    assert!(matches!(
+        bad_created.unprotect(&token),
+        Err(Error::Resolver(_))
+    ));
+}
+
+#[test]
+fn key_resolver_custom_algorithm_and_validity_windows() {
+    let repo = Arc::new(MemoryRepository::default());
+    let kek = [75u8; 32];
+    let source = DataProtectionProvider::builder(repo.clone(), KekEncryptor::new(kek))
+        .custom_algorithm(XorHmac)
+        .algorithm(Algorithm::Custom("xor-hmac".into()))
+        .build()
+        .unwrap();
+    let token = source
+        .create_protector("p")
+        .protect(b"custom-external")
+        .unwrap();
+    let (id, resolved) = extract_external(&repo, kek);
+    assert_eq!(resolved.algorithm, Algorithm::Custom("xor-hmac".into()));
+
+    let make = |with_custom: bool| {
+        let created = resolved.created;
+        let activates = resolved.activates;
+        let expires = resolved.expires;
+        let algorithm = resolved.algorithm.clone();
+        let secret = resolved.secret.clone();
+        let resolver = FnResolver(move |requested: &KeyId| {
+            Ok((*requested == id).then(|| ResolvedKey {
+                created,
+                activates,
+                expires,
+                algorithm: algorithm.clone(),
+                secret: secret.clone(),
+                revoked: false,
+            }))
+        });
+        let mut builder = DataProtectionProvider::builder(
+            MemoryRepository::default(),
+            KekEncryptor::new([76; 32]),
+        )
+        .key_resolver(resolver);
+        if with_custom {
+            builder = builder.custom_algorithm(XorHmac);
+        }
+        builder.build().unwrap().create_protector("p")
+    };
+    assert_eq!(make(true).unprotect(&token).unwrap(), b"custom-external");
+    assert!(make(false).unprotect(&token).is_err());
+
+    // Decryption only needs the key material; expired or not-yet-activated
+    // resolved keys still decrypt existing payloads (same as local keys).
+    let (token, id, resolved) = external_token([77u8; 32]);
+    let now = SystemTime::now();
+    for (created, activates, expires) in [
+        (now - DAY * 3, now - DAY * 2, now - DAY),
+        (now, now + DAY, now + DAY * 2),
+    ] {
+        let algorithm = resolved.algorithm.clone();
+        let secret = resolved.secret.clone();
+        let resolver = FnResolver(move |requested: &KeyId| {
+            if *requested != id {
+                return Ok(None);
+            }
+            Ok(Some(ResolvedKey {
+                created,
+                activates,
+                expires,
+                algorithm: algorithm.clone(),
+                secret: secret.clone(),
+                revoked: false,
+            }))
+        });
+        let provider = DataProtectionProvider::builder(
+            MemoryRepository::default(),
+            KekEncryptor::new([78; 32]),
+        )
+        .key_resolver(resolver)
+        .build()
+        .unwrap()
+        .create_protector("p");
+        assert_eq!(provider.unprotect(&token).unwrap(), b"external");
+    }
 }
 
 /// Needs a server: DP_POSTGRES_URL=postgres://postgres:postgres@127.0.0.1:5432/postgres
 #[cfg(feature = "postgres")]
 #[test]
 fn postgres() {
-    let Ok(url) = std::env::var("DP_POSTGRES_URL") else {
+    let Some(url) = postgres_env("DP_POSTGRES_URL", "DP_TEST_REQUIRE_POSTGRES") else {
         return;
     };
     let _guard = POSTGRES_TEST_LOCK
@@ -1219,10 +1454,10 @@ fn postgres() {
 #[cfg(feature = "postgres")]
 #[test]
 fn postgres_tls() {
-    let Ok(url) = std::env::var("DP_POSTGRES_TLS_URL") else {
+    let Some(url) = postgres_env("DP_POSTGRES_TLS_URL", "DP_TEST_REQUIRE_POSTGRES_TLS") else {
         return;
     };
-    let Ok(ca) = std::env::var("DP_POSTGRES_TLS_CA") else {
+    let Some(ca) = postgres_env("DP_POSTGRES_TLS_CA", "DP_TEST_REQUIRE_POSTGRES_TLS") else {
         return;
     };
     let make = || {
@@ -1242,4 +1477,9 @@ fn postgres_tls() {
     };
     let token = make().protect(b"v").unwrap();
     assert_eq!(make().unprotect(&token).unwrap(), b"v");
+
+    // The default trust store must reject the test CA's self-signed server.
+    assert!(PostgresRepository::new(&url).is_err());
+    let no_ca = native_tls::TlsConnector::builder().build().unwrap();
+    assert!(PostgresRepository::with_tls_connector(&url, no_ca).is_err());
 }

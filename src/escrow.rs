@@ -43,7 +43,7 @@ fn secs(t: SystemTime) -> Result<u64> {
         .map_err(|_| Error::Config("escrow date before 1970"))
 }
 
-#[cfg(any(feature = "sqlite", feature = "postgres"))]
+#[cfg(feature = "postgres")]
 fn secs_i64(t: SystemTime) -> Result<i64> {
     i64::try_from(secs(t)?).map_err(|_| Error::Config("escrow date out of range"))
 }

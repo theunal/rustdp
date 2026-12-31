@@ -304,7 +304,8 @@ impl KeyRepository for PostgresRepository {
 pub use redis::{ClientTlsConfig as RedisClientTlsConfig, TlsCertificates as RedisTlsCertificates};
 
 /// All records live in one Redis hash. Enable Redis persistence, or keys (and data) can be lost.
-/// `rediss://` URLs use TLS with the operating system trust store and certificate verification.
+/// `rediss://` URLs use TLS with the operating system trust store and certificate verification;
+/// the `#insecure` URL fragment is rejected.
 #[cfg(feature = "redis")]
 pub struct RedisRepository {
     client: redis::Client,
@@ -312,10 +313,25 @@ pub struct RedisRepository {
 }
 
 #[cfg(feature = "redis")]
+fn validate_redis_url(url: &str) -> Result<()> {
+    if url
+        .split_once('#')
+        .is_some_and(|(_, fragment)| fragment == "insecure")
+    {
+        return Err(Error::Config(
+            "Redis URL fragments must not disable TLS certificate verification (#insecure)",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(feature = "redis")]
 impl RedisRepository {
     /// Opens a Redis repository. Supports `redis://` and `rediss://` URLs; `rediss://`
-    /// verifies the server against the operating system trust store.
+    /// verifies the server against the operating system trust store. URLs with the
+    /// `#insecure` fragment are rejected.
     pub fn new(url: &str, hash: impl Into<String>) -> Result<Self> {
+        validate_redis_url(url)?;
         let client = redis::Client::open(url).map_err(db)?;
         Ok(Self {
             client,
@@ -324,13 +340,15 @@ impl RedisRepository {
     }
 
     /// Opens a Redis repository with caller-supplied TLS certificates, e.g. for a
-    /// private CA or client certificate/mTLS. The URL must use the `rediss://` scheme.
-    /// Supplying a root certificate replaces the operating system trust store.
+    /// private CA or client certificate/mTLS. The URL must use the `rediss://` scheme
+    /// and must not contain the `#insecure` fragment. Supplying a root certificate
+    /// replaces the operating system trust store.
     pub fn with_tls_certificates(
         url: &str,
         hash: impl Into<String>,
         certificates: RedisTlsCertificates,
     ) -> Result<Self> {
+        validate_redis_url(url)?;
         let client = redis::Client::build_with_tls(url, certificates).map_err(db)?;
         Ok(Self {
             client,

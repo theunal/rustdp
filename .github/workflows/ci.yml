@@ -4,8 +4,11 @@ name: CI
 # - push of a v* tag: checks, then publishes to crates.io
 on:
   push:
+    branches:
+      - "**"
     tags:
       - "v*"
+  pull_request:
 
 permissions:
   contents: read
@@ -34,7 +37,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     services:
       redis:
-        image: redis:alpine
+        image: redis:8-alpine
         ports:
           - 6379:6379
         options: >-
@@ -75,7 +78,64 @@ jobs:
         env:
           DP_REDIS_URL: redis://127.0.0.1:6379
           DP_POSTGRES_URL: postgres://postgres:postgres@127.0.0.1:5432/postgres
+          DP_TEST_REQUIRE_REDIS: "1"
+          DP_TEST_REQUIRE_POSTGRES: "1"
         run: cargo test --features sqlite,redis,certificate,postgres,dpapi,dpapi-ng
+
+      - name: Run tests (default features)
+        run: cargo test --locked
+
+      - name: Test benchmarks (smoke)
+        if: matrix.arch == 'x64'
+        run: cargo bench --locked --bench protect -- --test
+
+  feature-matrix:
+    name: Feature matrix (${{ matrix.name }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: no default features
+            key: no-default
+            args: --no-default-features
+          - name: sqlite only
+            key: sqlite
+            args: --no-default-features --features sqlite
+          - name: redis only
+            key: redis
+            args: --no-default-features --features redis
+          - name: certificate only
+            key: certificate
+            args: --no-default-features --features certificate
+          - name: postgres only
+            key: postgres
+            args: --no-default-features --features postgres
+          - name: dpapi features compile
+            key: dpapi
+            args: --no-default-features --features dpapi,dpapi-ng
+          - name: sqlite + redis
+            key: sqlite-redis
+            args: --no-default-features --features sqlite,redis
+          - name: postgres + certificate
+            key: postgres-certificate
+            args: --no-default-features --features postgres,certificate
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ matrix.key }}
+
+      - name: Run feature matrix tests
+        run: cargo test --locked ${{ matrix.args }}
 
   windows:
     name: Test (Windows)
@@ -92,22 +152,26 @@ jobs:
       - name: Cache cargo
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
-      - name: Setup Redis
-        shell: pwsh
-        run: .\.github\scripts\setup-redis-windows.ps1
-
       - name: Run clippy
         run: cargo clippy --all-targets --features sqlite,redis,certificate,postgres,dpapi,dpapi-ng -- -D warnings
 
-      - name: Run tests
+      # Keep Redis in the same step as the tests: the runner terminates child
+      # processes started by a step when that step finishes.
+      - name: Setup Redis and run tests
+        shell: pwsh
         env:
           DP_REDIS_URL: redis://127.0.0.1:6379
-        run: cargo test --features sqlite,redis,certificate,postgres,dpapi,dpapi-ng
-
-      - name: Stop Redis
-        if: always()
-        shell: pwsh
-        run: Get-Process redis-server -ErrorAction SilentlyContinue | Stop-Process -Force
+          DP_TEST_REQUIRE_REDIS: "1"
+        run: |
+          .\.github\scripts\setup-redis-windows.ps1
+          $code = 0
+          try {
+            cargo test --locked --features sqlite,redis,certificate,postgres,dpapi,dpapi-ng
+            $code = $LASTEXITCODE
+          } finally {
+            Get-Process redis-server -ErrorAction SilentlyContinue | Stop-Process -Force
+          }
+          exit $code
 
   redis-tls:
     name: Test Redis TLS
@@ -192,6 +256,7 @@ jobs:
           DP_REDIS_MTLS_URL: rediss://127.0.0.1:6381
           DP_REDIS_MTLS_CERT: ${{ runner.temp }}/redis-tls/client.crt
           DP_REDIS_MTLS_KEY: ${{ runner.temp }}/redis-tls/client.key
+          DP_TEST_REQUIRE_REDIS_TLS: "1"
         run: cargo test --features redis --locked -- redis_tls --nocapture
 
   postgres-tls:
@@ -245,7 +310,35 @@ jobs:
         env:
           DP_POSTGRES_TLS_URL: postgres://postgres:postgres@127.0.0.1:5433/postgres?sslmode=require
           DP_POSTGRES_TLS_CA: ${{ runner.temp }}/pg-tls/ca.crt
-        run: cargo test --features postgres -- postgres_tls --nocapture
+          DP_TEST_REQUIRE_POSTGRES_TLS: "1"
+        run: cargo test --features postgres --locked -- postgres_tls --nocapture
+
+  fuzz:
+    name: Fuzz smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust nightly
+        uses: dtolnay/rust-toolchain@433b34784f5b975f1a98afdfcd8723899f9db394 # nightly
+
+      - name: Install cargo-fuzz
+        uses: taiki-e/install-action@2e53f2042a857e0917426871cbe3f2a9280eba17 # v2.91.14
+        with:
+          tool: cargo-fuzz@0.13.2
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: |
+            . -> target
+            fuzz -> target
+
+      - name: Fuzz untrusted inputs
+        working-directory: fuzz
+        run: cargo fuzz run untrusted -- -max_total_time=30 -max_len=4096
 
   msrv:
     name: Check MSRV (1.100.1)
@@ -293,7 +386,7 @@ jobs:
   verify-release:
     name: Verify release
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    needs: [test, windows, redis-tls, postgres-tls, msrv, supply-chain]
+    needs: [test, feature-matrix, windows, redis-tls, postgres-tls, fuzz, msrv, supply-chain]
     runs-on: ubuntu-latest
     steps:
       - name: Checkout

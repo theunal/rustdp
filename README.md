@@ -66,6 +66,9 @@ Feature flags: `sqlite`, `redis`, `postgres`, `certificate`,
 
 ### Redis TLS
 
+All key records live in one Redis hash. Enable Redis persistence (AOF/RDB), or keys and
+data can be lost when Redis restarts.
+
 With the `redis` feature, a `rediss://` URL uses TLS and verifies the server against the
 operating system trust store:
 
@@ -96,7 +99,8 @@ let repo = RedisRepository::with_tls_certificates(
 
 Set `client_tls: None` for a private CA without client authentication. Supplying
 `root_cert` replaces the operating system trust store rather than adding to it; server
-certificate verification is always enabled.
+certificate verification is always enabled, and URLs containing the `#insecure`
+fragment are rejected.
 
 ## Escrow sinks
 

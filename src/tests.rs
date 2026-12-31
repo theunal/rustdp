@@ -680,6 +680,64 @@ fn antiforgery_anonymous_and_expiry() {
 }
 
 #[test]
+fn web_tokens_reject_tampering_malformed_and_expired() {
+    fn flip_base64(s: &str) -> String {
+        let mut chars: Vec<char> = s.chars().collect();
+        let i = chars.len() / 2;
+        chars[i] = if chars[i] == 'A' { 'B' } else { 'A' };
+        chars.into_iter().collect()
+    }
+
+    let p = DataProtectionProvider::ephemeral().unwrap();
+    let c = ProtectedCookie::new(&p, "session").unwrap();
+    let set = c.set_cookie("value", DAY).unwrap();
+    let (name, token) = set[0].split(';').next().unwrap().split_once('=').unwrap();
+    assert_eq!(name, "session");
+    assert!(c.read(&format!("{name}={}", flip_base64(token))).is_err());
+    assert!(c.read("session=not-base64!").is_err());
+    assert!(matches!(
+        c.read("session=chunks-1; sessionC1=not-base64!"),
+        Err(Error::Invalid)
+    ));
+    let expired = c.set_cookie("value", Duration::ZERO).unwrap();
+    let expired_line = expired[0].split(';').next().unwrap();
+    assert!(matches!(c.read(expired_line), Err(Error::Expired)));
+
+    let af = Antiforgery::new(&p);
+    let t = af.issue(Some("ali"), DAY).unwrap();
+    assert!(af.validate("not-base64!", &t.request, Some("ali")).is_err());
+    assert!(af.validate(&t.cookie, "not-base64!", Some("ali")).is_err());
+    assert!(
+        af.validate(&flip_base64(&t.cookie), &t.request, Some("ali"))
+            .is_err()
+    );
+    assert!(
+        af.validate(&t.cookie, &flip_base64(&t.request), Some("ali"))
+            .is_err()
+    );
+    let other_provider = DataProtectionProvider::ephemeral().unwrap();
+    let other = Antiforgery::new(&other_provider);
+    assert!(other.validate(&t.cookie, &t.request, Some("ali")).is_err());
+
+    // A token protected under the wrong purpose subfield must fail even with the same key ring.
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
+    let root = p.create_protector("dp.antiforgery");
+    let cookie_protector = root.create_protector("cookie");
+    let wrong_request = root
+        .create_protector("request")
+        .create_protector("wrong")
+        .to_time_limited();
+    let secret = cookie_protector
+        .unprotect(&B64.decode(&t.cookie).unwrap())
+        .unwrap();
+    let mut payload = secret;
+    payload.push(1);
+    payload.extend_from_slice(b"ali");
+    let forged = B64.encode(wrong_request.protect(&payload, DAY).unwrap());
+    assert!(af.validate(&t.cookie, &forged, Some("ali")).is_err());
+}
+
+#[test]
 fn file_repository_rejects_invalid_names_and_ignores_non_json() {
     let d = dir();
     let repo = FileRepository::new(&d).unwrap();
@@ -701,6 +759,62 @@ fn file_repository_rejects_invalid_names_and_ignores_non_json() {
     let shared = Arc::new(MemoryRepository::default());
     store_via(&shared, "x", "r").unwrap();
     assert_eq!(shared.load().unwrap(), vec!["r".to_string()]);
+
+    // An unreadable .json entry makes load fail instead of silently skipping it.
+    std::fs::create_dir(d.join("bad.json")).unwrap();
+    assert!(matches!(repo.load(), Err(Error::Io(_))));
+    std::fs::remove_dir(d.join("bad.json")).unwrap();
+
+    // Rename failure (target is a directory) is reported as an IO error.
+    std::fs::create_dir(d.join("taken.json")).unwrap();
+    assert!(matches!(repo.store("taken", "{}"), Err(Error::Io(_))));
+    std::fs::remove_dir(d.join("taken.json")).unwrap();
+
+    std::fs::remove_dir_all(&d).unwrap();
+    assert!(matches!(repo.load(), Err(Error::Io(_))));
+    assert!(matches!(repo.store("x", "{}"), Err(Error::Io(_))));
+}
+
+#[cfg(feature = "sqlite")]
+#[test]
+fn sqlite_invalid_path_errors_are_storage() {
+    let d = dir();
+    std::fs::create_dir_all(&d).unwrap();
+    assert!(matches!(SqliteRepository::open(&d), Err(Error::Storage(_))));
+    let missing = d.join("missing").join("keys.db");
+    assert!(matches!(
+        SqliteRepository::open(&missing),
+        Err(Error::Storage(_))
+    ));
+    std::fs::remove_dir_all(d).unwrap();
+}
+
+#[cfg(feature = "sqlite")]
+#[test]
+fn sqlite_corrupt_and_locked_database_errors_are_storage() {
+    let d = dir();
+    std::fs::create_dir_all(&d).unwrap();
+
+    let corrupt = d.join("corrupt.db");
+    std::fs::write(&corrupt, b"not a sqlite database").unwrap();
+    assert!(matches!(
+        SqliteRepository::open(&corrupt),
+        Err(Error::Storage(_))
+    ));
+    assert!(matches!(
+        crate::escrow::SqliteEscrowSink::new(&corrupt),
+        Err(Error::Storage(_))
+    ));
+
+    let locked = d.join("locked.db");
+    let repo = SqliteRepository::open(&locked).unwrap();
+    repo.store("k", "v").unwrap();
+    let locker = rusqlite::Connection::open(&locked).unwrap();
+    locker.execute_batch("BEGIN EXCLUSIVE").unwrap();
+    assert!(matches!(repo.load(), Err(Error::Storage(_))));
+    drop(locker);
+    assert_eq!(repo.load().unwrap(), vec!["v".to_string()]);
+    drop(repo);
     std::fs::remove_dir_all(d).unwrap();
 }
 
