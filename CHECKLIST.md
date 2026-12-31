@@ -159,8 +159,8 @@ Durumlar: `[x]` tamam, `[~]` kısmi / bilinçli sınırlı, `[ ]` yok, `[–]` k
 - [x] Windows'ta DPAPI/DPAPI-NG ve dosya ACL testleri (CI'da `windows-latest` job'u)
 - [x] Fuzz hedefi (`fuzz/fuzz_targets/untrusted.rs`) ve derlenebilir `fuzz` manifest'i
 - [x] Kapsamlı birim/entegrasyon/dayanıklılık testleri (53 test, tüm özelliklerle)
-- [x] CI: yalnızca `v*` tag push'unda çalışır; fmt, clippy `-D warnings`, testler, MSRV, Windows testleri, Redis + PostgreSQL servisleri, TLS'li PostgreSQL job'u
-- [ ] `cargo audit` / `cargo deny` / `cargo machete` tedarik zinciri otomasyonunun CI'ya eklenmesi
+- [x] CI: yalnızca `v*` tag push'unda çalışır; fmt, clippy `-D warnings`, testler, MSRV, Windows testleri, Redis + PostgreSQL servisleri, TLS'li PostgreSQL job'u, tedarik zinciri job'u
+- [x] Tedarik zinciri otomasyonu: CI'da `cargo audit`, `cargo deny check` (`deny.toml`: advisory, lisans, ban, kaynak politikaları; Linux x64/arm64 + Windows hedefleri, tüm özellikler) ve `cargo machete`; `verify-release` bu job'a bağlı
 
 ## 10. Paketleme ve yayın
 
@@ -189,6 +189,7 @@ Durumlar: `[x]` tamam, `[~]` kısmi / bilinçli sınırlı, `[ ]` yok, `[–]` k
 - [x] Dayanıklılık: kesinti, stale cache, eşzamanlı rotasyon, bozuk kayıt, iptal yayılımı
 - [x] .NET GUID byte düzeni/formatlama testleri, yeni UUID v4 kimlikler ve eski Base64 key/revocation uyumluluğu
 - [x] Harici `KeyResolver` testleri (token çözme, cache yok, yerel öncelik, eksik/hatalı/revoked/geçersiz anahtar)
+- [x] Tedarik zinciri doğrulaması: `cargo audit`, `cargo deny check` ve `cargo machete` yerel olarak temiz; `Cargo.lock` repoya dahil edildi
 
 ## Özet
 
@@ -196,4 +197,4 @@ Durumlar: `[x]` tamam, `[~]` kısmi / bilinçli sınırlı, `[ ]` yok, `[–]` k
 
 **Bilinçli olarak eksik bırakılanlar:** .NET wire/XML format uyumu, bulut SDK'ları, tam ASP.NET Core web/middleware paritesi, DI/IOptions entegrasyonu.
 
-**Sonraki mantıklı adımlar:** Hazır bulut deposu/encryptor/KMS escrow companion crate'leri, cookie consent/policy katmanı, genişletilmiş antiforgery crate'i ve CI'ya `cargo audit` eklenmesi.
+**Sonraki mantıklı adımlar:** Hazır bulut deposu/encryptor/KMS escrow companion crate'leri, cookie consent/policy katmanı ve genişletilmiş antiforgery crate'i.

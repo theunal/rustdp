@@ -114,5 +114,7 @@ cargo test --features sqlite,redis,certificate,postgres,dpapi,dpapi-ng
 # For the PostgreSQL TLS test use DP_POSTGRES_TLS_URL and DP_POSTGRES_TLS_CA
 cargo bench
 cargo audit
+cargo deny check
+cargo machete
 cargo +nightly fuzz run untrusted
 ```
