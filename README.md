@@ -29,6 +29,10 @@ provider.key_manager().revoke_all("key compromised")?;
 - **Key escrow:** Implement `KeyEscrowSink` and add it with `.add_escrow_sink(...)`.
   Raw key material is delivered to all sinks before being written to disk; if any sink
   returns an error, the key is not created.
+- **Key IDs:** `KeyId` uses the 16-byte .NET `Guid.ToByteArray()` layout. Use
+  `id.to_guid_string()` / `format_key_id(&id)` for lowercase hyphenated GUIDs and
+  `parse_key_id(...)` for `D`, `N`, `B`, or `P` GUID input. New keys use random UUID v4
+  IDs stored as GUID strings; legacy Base64URL ID records remain readable.
 - **Revocation and change tracking:** `KeyInfo.revoked_at`, revocation records with a
   `revoked_at` field, `KeyManager::revoke_all_before(date, reason)`,
   `KeyManager::revision()`, and `KeyManager::wait_for_change(revision, timeout)`.

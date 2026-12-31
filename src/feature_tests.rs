@@ -689,6 +689,133 @@ fn file_repository_restricts_windows_acl() {
     std::fs::remove_dir_all(d).unwrap();
 }
 
+#[test]
+fn key_id_guid_format_matches_dotnet_byte_order() {
+    let id = parse_key_id("00112233-4455-6677-8899-aabbccddeeff").unwrap();
+    assert_eq!(
+        id,
+        [
+            0x33, 0x22, 0x11, 0x00, 0x55, 0x44, 0x77, 0x66, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd,
+            0xee, 0xff
+        ]
+    );
+    assert_eq!(id.to_guid_string(), "00112233-4455-6677-8899-aabbccddeeff");
+    assert_eq!(format_key_id(&id), "00112233-4455-6677-8899-aabbccddeeff");
+    for text in [
+        "00112233445566778899aabbccddeeff",
+        "{00112233-4455-6677-8899-AABBCCDDEEFF}",
+        "(00112233-4455-6677-8899-aabbccddeeff)",
+        " 00112233-4455-6677-8899-aabbccddeeff ",
+    ] {
+        assert_eq!(parse_key_id(text).unwrap(), id, "{text}");
+    }
+    for bad in [
+        "",
+        "short",
+        "00112233-4455-6677-8899-aabbccddeefg",
+        "{00112233445566778899aabbccddeeff}",
+        "00112233-4455-6677-8899-aabbccddeeff0",
+        "00112233_4455-6677-8899-aabbccddeeff",
+    ] {
+        assert!(parse_key_id(bad).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn new_key_ids_are_uuid_v4_and_persisted_as_guid() {
+    let repo = Arc::new(MemoryRepository::default());
+    let kek = [42u8; 32];
+    let p = DataProtectionProvider::builder(repo.clone(), KekEncryptor::new(kek))
+        .build()
+        .unwrap();
+    let token = p.create_protector("p").protect(b"v").unwrap();
+
+    let id = p.key_manager().keys().unwrap()[0].id;
+    let guid = id.to_guid_string();
+    assert_eq!(parse_key_id(&guid).unwrap(), id);
+    let bytes = guid.as_bytes();
+    assert_eq!(bytes[8], b'-');
+    assert_eq!(bytes[13], b'-');
+    assert_eq!(bytes[18], b'-');
+    assert_eq!(bytes[23], b'-');
+    assert_eq!(bytes[14], b'4', "{guid}");
+    assert!(matches!(bytes[19], b'8' | b'9' | b'a' | b'b'), "{guid}");
+
+    let raw_records = repo.load().unwrap();
+    assert_eq!(raw_records.len(), 1);
+    let signed: serde_json::Value = serde_json::from_str(&raw_records[0]).unwrap();
+    let body: serde_json::Value = serde_json::from_str(signed["body"].as_str().unwrap()).unwrap();
+    assert_eq!(body["id"].as_str().unwrap(), guid);
+
+    let again = DataProtectionProvider::builder(repo.clone(), KekEncryptor::new(kek))
+        .build()
+        .unwrap();
+    assert_eq!(again.create_protector("p").unprotect(&token).unwrap(), b"v");
+}
+
+#[test]
+fn legacy_base64_key_and_revocation_still_work() {
+    let kek = [55u8; 32];
+    let encryptor = KekEncryptor::new(kek);
+    let legacy_hex = "00112233-4455-6677-8899-aabbccddeeff";
+    let id = parse_key_id(legacy_hex).unwrap();
+    let legacy_id = B64.encode(id);
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let (created, activates, expires) = (now - 100, now - 100, now + DAY.as_secs() * 30);
+    let algorithm = Algorithm::Aes256Gcm;
+    let aad = format!("dp2|{legacy_id}|{created}|{activates}|{expires}|{algorithm:?}|kek");
+    let master = [66u8; 32];
+    let secret = B64.encode(encryptor.encrypt(&master, aad.as_bytes()).unwrap());
+    let body = serde_json::to_string(&serde_json::json!({
+        "type": "key",
+        "id": legacy_id,
+        "created": created,
+        "activates": activates,
+        "expires": expires,
+        "algorithm": algorithm,
+        "encryptor": "kek",
+        "secret": secret,
+    }))
+    .unwrap();
+    let integrity = encryptor.integrity_key().unwrap();
+    let mut mac = Hmac::<Sha256>::new_from_slice(&*integrity).unwrap();
+    mac.update(body.as_bytes());
+    let record = serde_json::to_string(&serde_json::json!({
+        "body": body,
+        "mac": B64.encode(mac.finalize().into_bytes()),
+    }))
+    .unwrap();
+
+    let repo = Arc::new(MemoryRepository::default());
+    repo.store(&format!("key-{legacy_id}"), &record).unwrap();
+    let p = DataProtectionProvider::builder(repo.clone(), KekEncryptor::new(kek))
+        .build()
+        .unwrap();
+    let token = p.create_protector("legacy").protect(b"old").unwrap();
+    let infos = p.key_manager().keys().unwrap();
+    assert_eq!(infos.len(), 1);
+    assert_eq!(infos[0].id, id);
+    assert_eq!(infos[0].id.to_guid_string(), legacy_hex);
+
+    p.key_manager().revoke_key(id, "test").unwrap();
+    let records = repo.load().unwrap();
+    assert!(
+        records
+            .iter()
+            .any(|r| r.contains("revocation") && r.contains(legacy_hex))
+    );
+    let again = DataProtectionProvider::builder(repo.clone(), KekEncryptor::new(kek))
+        .build()
+        .unwrap();
+    assert!(matches!(
+        again.create_protector("legacy").unprotect(&token),
+        Err(Error::Revoked)
+    ));
+}
+
 /// Needs a server: DP_POSTGRES_URL=postgres://postgres:postgres@127.0.0.1:5432/postgres
 #[cfg(feature = "postgres")]
 #[test]

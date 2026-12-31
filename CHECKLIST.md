@@ -69,7 +69,8 @@ Durumlar: `[x]` tamam, `[~]` kısmi / bilinçli sınırlı, `[ ]` yok, `[–]` k
 - [x] Bozuk/imzasız kayıtta fail-closed davranış
 - [x] Yeniden yüklemede tek uçuş (single-flight) ve eski yüklemenin yenisini ezmemesi
 - [x] `reload` sırasında gerçek değişiklikte revision artışı
-- [~] Key id 16 byte rastgele; .NET GUID eşdeğeri değil (kendi formatı)
+- [x] `.NET Guid` uyumlu key id: 16 byte, `Guid.ToByteArray()` mixed-endian düzeni; `to_guid_string` / `format_key_id` ve `parse_key_id` (`D`/`N`/`B`/`P`)
+- [x] Yeni key id'leri UUID v4 rastgele; yeni kayıtlar GUID string ile yazılır, eski Base64URL id'li kayıtlar okunmaya devam eder
 - [ ] Dış `IKeyResolver` arayüzü (ör. harici depodan key id ile anahtar çözme)
 - [–] .NET key ring XML dosya biçimi / `KeyRingProvider` iç yapısıyla birebir eşleşme
 
@@ -184,6 +185,7 @@ Durumlar: `[x]` tamam, `[~]` kısmi / bilinçli sınırlı, `[ ]` yok, `[–]` k
 - [x] Redis ve PostgreSQL entegrasyon testleri (ortam değişkeni varsa; CI'da çalışır)
 - [x] PostgreSQL TLS bağlantı testi (CI'da kendinden imzalı sertifikalı PostgreSQL container'ıyla çalışır)
 - [x] Dayanıklılık: kesinti, stale cache, eşzamanlı rotasyon, bozuk kayıt, iptal yayılımı
+- [x] .NET GUID byte düzeni/formatlama testleri, yeni UUID v4 kimlikler ve eski Base64 key/revocation uyumluluğu
 
 ## Özet
 

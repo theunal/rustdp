@@ -25,6 +25,128 @@ const CLOCK_SKEW: u64 = 300;
 
 pub type KeyId = [u8; 16];
 
+/// Formats and parses [`KeyId`] values as .NET-compatible GUIDs.
+///
+/// The 16 key-id bytes use the .NET `Guid.ToByteArray()` mixed-endian layout,
+/// so `new Guid(key_id_bytes).ToString()` matches [`format_key_id`].
+pub trait KeyIdExt {
+    /// Formats the key id as a lowercase hyphenated .NET GUID (`D` format).
+    fn to_guid_string(&self) -> String;
+}
+
+impl KeyIdExt for KeyId {
+    fn to_guid_string(&self) -> String {
+        format_key_id(self)
+    }
+}
+
+/// Formats 16 key-id bytes as a lowercase hyphenated .NET GUID (`D` format).
+pub fn format_key_id(id: &KeyId) -> String {
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        id[3],
+        id[2],
+        id[1],
+        id[0],
+        id[5],
+        id[4],
+        id[7],
+        id[6],
+        id[8],
+        id[9],
+        id[10],
+        id[11],
+        id[12],
+        id[13],
+        id[14],
+        id[15]
+    )
+}
+
+/// Parses a .NET GUID (`D`, `N`, `B` or `P` format, case-insensitive) into key-id bytes.
+pub fn parse_key_id(s: &str) -> Result<KeyId> {
+    let s = s.trim();
+    let (inner, wrapped) =
+        if let Some(inner) = s.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
+            (inner, true)
+        } else if let Some(inner) = s.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
+            (inner, true)
+        } else {
+            (s, false)
+        };
+    if wrapped && inner.len() != 36 {
+        return Err(Error::Invalid);
+    }
+
+    let mut hex = [0u8; 32];
+    match inner.len() {
+        32 => {
+            if !inner.is_ascii() {
+                return Err(Error::Invalid);
+            }
+            hex.copy_from_slice(inner.as_bytes());
+        }
+        36 => {
+            let bytes = inner.as_bytes();
+            let mut j = 0;
+            for (i, &b) in bytes.iter().enumerate() {
+                if matches!(i, 8 | 13 | 18 | 23) {
+                    if b != b'-' {
+                        return Err(Error::Invalid);
+                    }
+                } else if j < hex.len() {
+                    hex[j] = b;
+                    j += 1;
+                } else {
+                    return Err(Error::Invalid);
+                }
+            }
+            if j != hex.len() {
+                return Err(Error::Invalid);
+            }
+        }
+        _ => return Err(Error::Invalid),
+    }
+    if !hex.iter().all(u8::is_ascii_hexdigit) {
+        return Err(Error::Invalid);
+    }
+
+    let mut logical = [0u8; 16];
+    for (i, byte) in logical.iter_mut().enumerate() {
+        let text = std::str::from_utf8(&hex[i * 2..i * 2 + 2]).map_err(|_| Error::Invalid)?;
+        *byte = u8::from_str_radix(text, 16).map_err(|_| Error::Invalid)?;
+    }
+
+    Ok([
+        logical[3],
+        logical[2],
+        logical[1],
+        logical[0],
+        logical[5],
+        logical[4],
+        logical[7],
+        logical[6],
+        logical[8],
+        logical[9],
+        logical[10],
+        logical[11],
+        logical[12],
+        logical[13],
+        logical[14],
+        logical[15],
+    ])
+}
+
+/// Generates a random UUID v4 in .NET `Guid.ToByteArray()` byte order.
+fn new_key_id() -> KeyId {
+    let mut id: KeyId = crate::random();
+    // The version and variant fields live in canonical bytes 6 and 8, which map
+    // to bytes 7 and 8 of the .NET little-endian layout.
+    id[7] = (id[7] & 0x0f) | 0x40;
+    id[8] = (id[8] & 0x3f) | 0x80;
+    id
+}
+
 /// Cipher used for payload encryption.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EncryptionAlgorithm {
@@ -569,8 +691,8 @@ impl Ring {
     }
 
     fn create(&self, activates: u64, expires: u64) -> Result<KeyId> {
-        let id_bytes: KeyId = crate::random();
-        let id = B64.encode(id_bytes);
+        let id_bytes = new_key_id();
+        let id = format_key_id(&id_bytes);
         let created = self.now();
         let algorithm = self.options.algorithm.clone();
         let enc = &self.encryptors[0];
@@ -590,7 +712,7 @@ impl Ring {
         let secret = B64.encode(enc.encrypt(&*master, aad.as_bytes())?);
         let name = format!("key-{id}");
         let record = Record::Key {
-            id,
+            id: id.clone(),
             created,
             activates,
             expires,
@@ -599,21 +721,21 @@ impl Ring {
             encryptor: enc.kind().to_owned(),
         };
         self.write_record(&name, &record)?;
-        info!(key = %B64.encode(id_bytes), activates, expires, "key created");
+        info!(key = %id, activates, expires, "key created");
         self.reload()?;
         Ok(id_bytes)
     }
 
     fn revoke(&self, id: &KeyId, reason: &str, revoked_at: u64) -> Result<()> {
-        let key_id = B64.encode(id);
+        let key_id = format_key_id(id);
         let name = format!("revocation-{key_id}");
         let record = Record::Revocation {
-            key_id,
+            key_id: key_id.clone(),
             revoked_at,
             reason: reason.into(),
         };
         self.write_record(&name, &record)?;
-        warn!(key = %B64.encode(id), reason, "key revoked");
+        warn!(key = %key_id, reason, "key revoked");
         // effective here at once, even if the next reload fails
         let mut state = self.state.write().unwrap();
         state.revoked.insert(*id, (reason.into(), revoked_at));
@@ -638,10 +760,12 @@ impl Ring {
 }
 
 fn decode_id(s: &str) -> Result<KeyId> {
-    B64.decode(s)
-        .ok()
-        .and_then(|v| v.try_into().ok())
-        .ok_or(Error::Invalid)
+    parse_key_id(s).or_else(|_| {
+        B64.decode(s)
+            .ok()
+            .and_then(|v| v.try_into().ok())
+            .ok_or(Error::Invalid)
+    })
 }
 
 fn time(secs: u64) -> SystemTime {

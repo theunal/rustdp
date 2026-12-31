@@ -9,8 +9,8 @@ pub mod web;
 pub use crypto::AuthenticatedEncryptor;
 pub use error::{Error, Result};
 pub use keys::{
-    Algorithm, EncryptionAlgorithm, EscrowedKey, KeyEscrowSink, KeyId, KeyInfo, KeyManager,
-    KeyStatus, ValidationAlgorithm,
+    Algorithm, EncryptionAlgorithm, EscrowedKey, KeyEscrowSink, KeyId, KeyIdExt, KeyInfo,
+    KeyManager, KeyStatus, ValidationAlgorithm, format_key_id, parse_key_id,
 };
 pub use protector::{
     DataProtectionBuilder, DataProtectionProvider, DataProtector, TimeLimitedDataProtector,
