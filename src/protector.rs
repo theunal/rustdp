@@ -13,7 +13,8 @@ use crate::{
     Algorithm, EncryptionAlgorithm, Error, KeyManager, Result, ValidationAlgorithm,
     crypto::{self, AuthenticatedEncryptor, subkey_len},
     encryptor::{KekEncryptor, KeyEncryptor},
-    keys::{Clock, DAY, Key, KeyEscrowSink, KeyId, KeyResolver, Options, Ring, system_clock},
+    escrow::KeyEscrowSink,
+    keys::{Clock, DAY, Key, KeyId, KeyResolver, Options, Ring, system_clock},
     repository::{FileRepository, KeyRepository, MemoryRepository},
 };
 

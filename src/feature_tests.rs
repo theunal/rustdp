@@ -357,6 +357,190 @@ fn escrow_sinks_receive_raw_key_and_fail_closed() {
 }
 
 #[test]
+fn file_escrow_sink_writes_secure_records_and_rejects_duplicates() {
+    let d = dir();
+    let sink = Arc::new(crate::escrow::FileEscrowSink::new(&d).unwrap());
+    let provider =
+        DataProtectionProvider::builder(MemoryRepository::default(), KekEncryptor::new([24; 32]))
+            .add_escrow_sink(sink.clone())
+            .build()
+            .unwrap();
+    provider.create_protector("p").protect(b"v").unwrap();
+    let infos = provider.key_manager().keys().unwrap();
+    assert_eq!(infos.len(), 1);
+    let info = &infos[0];
+    let name = format!("escrow-{}.json", info.id.to_guid_string());
+    let files: Vec<String> = std::fs::read_dir(&d)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert_eq!(files, vec![name.clone()]);
+
+    let raw = std::fs::read_to_string(d.join(&name)).unwrap();
+    let body: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(body["id"].as_str().unwrap(), info.id.to_guid_string());
+    assert_eq!(body["created"].as_u64().unwrap(), secs(info.created));
+    assert_eq!(body["activates"].as_u64().unwrap(), secs(info.activates));
+    assert_eq!(body["expires"].as_u64().unwrap(), secs(info.expires));
+    assert_eq!(
+        serde_json::from_value::<Algorithm>(body["algorithm"].clone()).unwrap(),
+        info.algorithm
+    );
+    let secret = B64.decode(body["secret"].as_str().unwrap()).unwrap();
+    assert_eq!(secret.len(), 32);
+
+    let duplicate = EscrowedKey {
+        id: info.id,
+        created: info.created,
+        activates: info.activates,
+        expires: info.expires,
+        algorithm: &info.algorithm,
+        secret: &secret,
+    };
+    assert!(matches!(sink.store(&duplicate), Err(Error::Storage(_))));
+    assert_eq!(std::fs::read_dir(&d).unwrap().count(), 1);
+    std::fs::remove_dir_all(d).unwrap();
+}
+
+fn secs(t: SystemTime) -> u64 {
+    t.duration_since(UNIX_EPOCH).unwrap().as_secs()
+}
+
+#[cfg(feature = "sqlite")]
+#[test]
+fn sqlite_escrow_sink_stores_raw_keys_and_rejects_duplicates() {
+    let d = dir();
+    std::fs::create_dir_all(&d).unwrap();
+    let path = d.join("escrow.db");
+    let sink = Arc::new(crate::escrow::SqliteEscrowSink::new(&path).unwrap());
+    let provider =
+        DataProtectionProvider::builder(MemoryRepository::default(), KekEncryptor::new([25; 32]))
+            .add_escrow_sink(sink.clone())
+            .build()
+            .unwrap();
+    provider.create_protector("p").protect(b"v").unwrap();
+    let infos = provider.key_manager().keys().unwrap();
+    assert_eq!(infos.len(), 1);
+    let info = &infos[0];
+
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    let (id, algorithm, secret): (String, String, Vec<u8>) = conn
+        .query_row("SELECT id, algorithm, secret FROM dp_escrow", [], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })
+        .unwrap();
+    assert_eq!(id, info.id.to_guid_string());
+    assert_eq!(algorithm, serde_json::to_string(&info.algorithm).unwrap());
+    assert_eq!(secret.len(), 32);
+
+    let duplicate = EscrowedKey {
+        id: info.id,
+        created: info.created,
+        activates: info.activates,
+        expires: info.expires,
+        algorithm: &info.algorithm,
+        secret: &secret,
+    };
+    assert!(matches!(sink.store(&duplicate), Err(Error::Storage(_))));
+    let count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM dp_escrow", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(count, 1);
+    drop(conn);
+    drop(provider);
+    drop(sink);
+    std::fs::remove_dir_all(d).unwrap();
+}
+
+/// Needs a server: DP_POSTGRES_URL=postgres://postgres:postgres@127.0.0.1:5432/postgres
+#[cfg(feature = "postgres")]
+#[test]
+fn postgres_escrow() {
+    let Ok(url) = std::env::var("DP_POSTGRES_URL") else {
+        return;
+    };
+    let sink = Arc::new(crate::escrow::PostgresEscrowSink::new(&url).unwrap());
+    let provider = DataProtectionProvider::builder(
+        PostgresRepository::new(&url).unwrap(),
+        KekEncryptor::new([26; 32]),
+    )
+    .application_name("rustdp-postgres-escrow-test")
+    .add_escrow_sink(sink.clone())
+    .disable_automatic_key_generation()
+    .build()
+    .unwrap();
+    let now = SystemTime::now();
+    let id = provider
+        .key_manager()
+        .create_key(now - Duration::from_secs(60), now + DAY * 30)
+        .unwrap();
+    let id_text = id.to_guid_string();
+    let mut client = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    let row = client
+        .query_one(
+            "SELECT id, algorithm, secret FROM dp_escrow WHERE id = $1",
+            &[&id_text],
+        )
+        .unwrap();
+    let stored_id: String = row.get(0);
+    let algorithm: String = row.get(1);
+    let secret: Vec<u8> = row.get(2);
+    assert_eq!(stored_id, id_text);
+    assert_eq!(
+        algorithm,
+        serde_json::to_string(&Algorithm::Aes256Gcm).unwrap()
+    );
+    assert_eq!(secret.len(), 32);
+    let info = provider
+        .key_manager()
+        .keys()
+        .unwrap()
+        .into_iter()
+        .find(|k| k.id == id)
+        .unwrap();
+    let duplicate = EscrowedKey {
+        id,
+        created: info.created,
+        activates: info.activates,
+        expires: info.expires,
+        algorithm: &info.algorithm,
+        secret: &secret,
+    };
+    assert!(matches!(sink.store(&duplicate), Err(Error::Storage(_))));
+}
+
+/// Needs TLS-enabled server and CA: DP_POSTGRES_TLS_URL, DP_POSTGRES_TLS_CA
+#[cfg(feature = "postgres")]
+#[test]
+fn postgres_tls_escrow() {
+    let Ok(url) = std::env::var("DP_POSTGRES_TLS_URL") else {
+        return;
+    };
+    let Ok(ca) = std::env::var("DP_POSTGRES_TLS_CA") else {
+        return;
+    };
+    let cert = native_tls::Certificate::from_pem(&std::fs::read(&ca).unwrap()).unwrap();
+    let connector = native_tls::TlsConnector::builder()
+        .add_root_certificate(cert)
+        .build()
+        .unwrap();
+    let sink = crate::escrow::PostgresEscrowSink::with_tls_connector(&url, connector).unwrap();
+    let id: KeyId = random();
+    let now = SystemTime::now();
+    let secret = [9u8; 32];
+    let key = EscrowedKey {
+        id,
+        created: now - Duration::from_secs(60),
+        activates: now - Duration::from_secs(60),
+        expires: now + DAY * 30,
+        algorithm: &Algorithm::Aes256Gcm,
+        secret: &secret,
+    };
+    sink.store(&key).unwrap();
+    assert!(matches!(sink.store(&key), Err(Error::Storage(_))));
+}
+
+#[test]
 fn revocation_dates_and_revoke_all_before() {
     let now = Arc::new(AtomicU64::new(1_000_000));
     let clock = now.clone();

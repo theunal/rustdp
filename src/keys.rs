@@ -14,7 +14,10 @@ use tracing::{error, info, warn};
 use zeroize::Zeroizing;
 
 use crate::{
-    Error, Result, crypto::AuthenticatedEncryptor, encryptor::KeyEncryptor,
+    Error, Result,
+    crypto::AuthenticatedEncryptor,
+    encryptor::KeyEncryptor,
+    escrow::{EscrowedKey, KeyEscrowSink},
     repository::KeyRepository,
 };
 
@@ -274,27 +277,6 @@ pub struct KeyInfo {
     pub status: KeyStatus,
     pub revocation_reason: Option<String>,
     pub revoked_at: Option<SystemTime>,
-}
-
-/// Raw key material and metadata handed to escrow sinks before the key is persisted.
-pub struct EscrowedKey<'a> {
-    pub id: KeyId,
-    pub created: SystemTime,
-    pub activates: SystemTime,
-    pub expires: SystemTime,
-    pub algorithm: &'a Algorithm,
-    pub secret: &'a [u8],
-}
-
-/// Equivalent of `IKeyEscrowSink`. An error prevents key creation.
-pub trait KeyEscrowSink: Send + Sync {
-    fn store(&self, key: &EscrowedKey<'_>) -> Result<()>;
-}
-
-impl<T: KeyEscrowSink + ?Sized> KeyEscrowSink for Arc<T> {
-    fn store(&self, key: &EscrowedKey<'_>) -> Result<()> {
-        (**self).store(key)
-    }
 }
 
 /// Raw key material and metadata returned by a [`KeyResolver`].

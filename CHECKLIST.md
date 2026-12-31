@@ -115,7 +115,8 @@ Durumlar: `[x]` tamam, `[~]` kısmi / bilinçli sınırlı, `[ ]` yok, `[–]` k
 - [x] Escrow'un anahtar kalıcı yazılmadan **önce** çağrılması
 - [x] Sink hatasında anahtar oluşturmanın iptali (fail-closed)
 - [x] `Arc<T>` sink desteği
-- [ ] Hazır kurumsal escrow sink'leri (dosya/DB/KMS) — custom trait ile uygulanabilir
+- [x] Hazır dosya/DB escrow sink'leri: `FileEscrowSink`, `SqliteEscrowSink` (`sqlite`), `PostgresEscrowSink` (`postgres`, TLS/`with_tls_connector`); atomik dosya yazımı, kısıtlı izinler/ACL, duplicate reddi
+- [~] KMS escrow sink'leri ağır bulut SDK'ları için ayrı companion crate politikasına bırakıldı; core crate'e dahil edilmedi
 
 ## 7. Revocation / iptal
 
@@ -157,7 +158,7 @@ Durumlar: `[x]` tamam, `[~]` kısmi / bilinçli sınırlı, `[ ]` yok, `[–]` k
 - [x] Fail-closed kayıt doğrulama ve bilinmeyen algoritma davranışı
 - [x] Windows'ta DPAPI/DPAPI-NG ve dosya ACL testleri (CI'da `windows-latest` job'u)
 - [x] Fuzz hedefi (`fuzz/fuzz_targets/untrusted.rs`) ve derlenebilir `fuzz` manifest'i
-- [x] Kapsamlı birim/entegrasyon/dayanıklılık testleri (49 test, tüm özelliklerle)
+- [x] Kapsamlı birim/entegrasyon/dayanıklılık testleri (53 test, tüm özelliklerle)
 - [x] CI: yalnızca `v*` tag push'unda çalışır; fmt, clippy `-D warnings`, testler, MSRV, Windows testleri, Redis + PostgreSQL servisleri, TLS'li PostgreSQL job'u
 - [ ] `cargo audit` / `cargo deny` / `cargo machete` tedarik zinciri otomasyonunun CI'ya eklenmesi
 
@@ -177,6 +178,7 @@ Durumlar: `[x]` tamam, `[~]` kısmi / bilinçli sınırlı, `[ ]` yok, `[–]` k
 - [x] CBC-HMAC AAD bağlaması ve tek bit hata testleri
 - [x] Custom algoritma kayıt/restart/missing fail-closed testleri
 - [x] Escrow içeriği, ham anahtar eşleşmesi ve hata davranışı testleri
+- [x] Dosya/SQLite escrow sink testleri (JSON/satır içeriği, ham secret, duplicate reddi); PostgreSQL escrow ve TLS testleri (ortam değişkeni varsa; CI'da çalışır)
 - [x] Revocation tarihleri, restart kalıcılığı, `revoke_all_before` testleri
 - [x] Revision / `wait_for_change` / başka örnekten `refresh` testleri
 - [x] Cookie seçenekleri, injection doğrulaması, parçalı cookie testleri
@@ -190,8 +192,8 @@ Durumlar: `[x]` tamam, `[~]` kısmi / bilinçli sınırlı, `[ ]` yok, `[–]` k
 
 ## Özet
 
-**Tamamlanan çekirdek parite:** veri koruyucu API'leri, amaç izolasyonu, süreli koruma, genişletilmiş algoritma seti, custom algoritma, anahtar yaşam döngüsü, otomatik rotasyon, revizyon/uyandırma, escrow, iptal tarihleri, dosya/SQLite/Redis/PostgreSQL depoları, KEK/sertifika/DPAPI/DPAPI-NG encryptor'ları, temel cookie seçenekleri ve antiforgery. Paketleme, lisans metadatası, tag bazlı CI ve crates.io yayın akışı tamamlandı; `v0.2.0` yayınlandı.
+**Tamamlanan çekirdek parite:** veri koruyucu API'leri, amaç izolasyonu, süreli koruma, genişletilmiş algoritma seti, custom algoritma, anahtar yaşam döngüsü, otomatik rotasyon, revizyon/uyandırma, escrow (dosya/SQLite/PostgreSQL sink'leri), dış `KeyResolver`, iptal tarihleri, dosya/SQLite/Redis/PostgreSQL depoları, KEK/sertifika/DPAPI/DPAPI-NG encryptor'ları, temel cookie seçenekleri ve antiforgery. Paketleme, lisans metadatası, tag bazlı CI ve crates.io yayın akışı tamamlandı; `v0.2.0` yayınlandı.
 
 **Bilinçli olarak eksik bırakılanlar:** .NET wire/XML format uyumu, bulut SDK'ları, tam ASP.NET Core web/middleware paritesi, DI/IOptions entegrasyonu.
 
-**Sonraki mantıklı adımlar:** Hazır bulut deposu/encryptor companion crate'leri, cookie consent/policy katmanı, genişletilmiş antiforgery crate'i ve CI'ya `cargo audit` eklenmesi.
+**Sonraki mantıklı adımlar:** Hazır bulut deposu/encryptor/KMS escrow companion crate'leri, cookie consent/policy katmanı, genişletilmiş antiforgery crate'i ve CI'ya `cargo audit` eklenmesi.

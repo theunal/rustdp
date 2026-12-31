@@ -62,7 +62,7 @@ pub(crate) fn current_user_sid() -> Result<String> {
 }
 
 #[cfg(windows)]
-fn restrict(path: &std::path::Path, dir: bool) -> Result<()> {
+pub(crate) fn restrict(path: &std::path::Path, dir: bool) -> Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::{
         Foundation::LocalFree,

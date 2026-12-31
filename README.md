@@ -28,7 +28,11 @@ provider.key_manager().revoke_all("key compromised")?;
   create or open records (fail closed).
 - **Key escrow:** Implement `KeyEscrowSink` and add it with `.add_escrow_sink(...)`.
   Raw key material is delivered to all sinks before being written to disk; if any sink
-  returns an error, the key is not created.
+  returns an error, the key is not created. Built-in sinks:
+  `escrow::FileEscrowSink`, `escrow::SqliteEscrowSink` (`sqlite` feature), and
+  `escrow::PostgresEscrowSink` (`postgres` feature; TLS via `sslmode` in the URL or
+  `with_tls_connector`). Cloud KMS escrow sinks belong in separate companion crates
+  so provider SDKs stay out of the core crate.
 - **External key resolution:** Implement `KeyResolver` (the .NET `IKeyResolver`
   equivalent) and register it with `.key_resolver(...)`. It is consulted only when a key
   id is missing from the local key ring and is used only for `unprotect`; new payloads
@@ -57,6 +61,34 @@ provider.key_manager().revoke_all("key compromised")?;
 
 Feature flags: `sqlite`, `redis`, `postgres`, `certificate`,
 `dpapi` (Windows only), `dpapi-ng` (Windows only).
+
+## Escrow sinks
+
+```rust
+use rustdp::escrow::{FileEscrowSink, SqliteEscrowSink};
+use rustdp::{DataProtectionProvider, encryptor::KekEncryptor, repository::FileRepository};
+
+let provider = DataProtectionProvider::builder(
+    FileRepository::new("keys")?,
+    KekEncryptor::new(kek),
+)
+.add_escrow_sink(FileEscrowSink::new("escrow")?)
+.build()?;
+
+// With the `sqlite` feature:
+let sqlite = SqliteEscrowSink::new("escrow.db")?;
+
+// With the `postgres` feature:
+let postgres = rustdp::escrow::PostgresEscrowSink::new(&database_url)?;
+// Or use PostgresEscrowSink::with_tls_connector(&url, connector) for a custom CA/mTLS.
+```
+
+Escrow files and rows contain **raw master keys**. Store them in an access-controlled,
+backed-up location separate from the key repository, and protect them at rest with
+appropriate OS/DB/KMS controls. The file sink creates `escrow-<key-guid>.json` records
+atomically, restricts permissions to the current user/owner, and rejects duplicate key
+ids; SQLite and PostgreSQL sinks reject duplicate rows and fail key creation on write
+errors.
 
 ## Things to know
 - Key records from versions before 0.1 and 0.2 cannot be read (records are HMAC-signed).
