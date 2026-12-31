@@ -660,15 +660,23 @@ impl Ring {
         if failed.is_some_and(|t| t.elapsed() < self.options.retry) {
             return;
         }
-        let result = self.reload().and_then(|()| {
-            if self.needs_successor(current) {
-                self.create(
-                    current.expires,
-                    self.now() + self.options.lifetime.as_secs(),
-                )?;
-            }
-            Ok(())
-        });
+        let result = {
+            let mut action = || -> Result<()> {
+                self.reload()?;
+                if self.needs_successor(current) {
+                    // The successor becomes active when the current key expires and
+                    // must stay active for a full configured lifetime from then on.
+                    self.create(
+                        current.expires,
+                        current
+                            .expires
+                            .saturating_add(self.options.lifetime.as_secs()),
+                    )?;
+                }
+                Ok(())
+            };
+            self.repo.with_rotation_lock(&mut action)
+        };
         *failed = result.err().map(|e| {
             warn!(error = %e, "key rotation failed, will retry");
             Instant::now()

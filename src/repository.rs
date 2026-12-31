@@ -9,6 +9,12 @@ pub trait KeyRepository: Send + Sync {
     fn load(&self) -> Result<Vec<String>>;
     /// Inserts or replaces the record called `name`.
     fn store(&self, name: &str, record: &str) -> Result<()>;
+    /// Runs `f` while holding a storage-wide rotation lock when supported, so
+    /// concurrent instances do not create duplicate successor keys. The default
+    /// implementation just runs `f`.
+    fn with_rotation_lock(&self, f: &mut dyn FnMut() -> Result<()>) -> Result<()> {
+        f()
+    }
 }
 
 impl<T: KeyRepository + ?Sized> KeyRepository for std::sync::Arc<T> {
@@ -17,6 +23,9 @@ impl<T: KeyRepository + ?Sized> KeyRepository for std::sync::Arc<T> {
     }
     fn store(&self, name: &str, record: &str) -> Result<()> {
         (**self).store(name, record)
+    }
+    fn with_rotation_lock(&self, f: &mut dyn FnMut() -> Result<()>) -> Result<()> {
+        (**self).with_rotation_lock(f)
     }
 }
 
@@ -380,5 +389,32 @@ impl KeyRepository for RedisRepository {
             .arg(record)
             .query(&mut self.connect()?)
             .map_err(db)
+    }
+
+    fn with_rotation_lock(&self, f: &mut dyn FnMut() -> Result<()>) -> Result<()> {
+        let lock_key = format!("{}:rotation-lock", self.hash);
+        let token = format!("{:032x}", u128::from_le_bytes(crate::random()));
+        let mut conn = self.connect()?;
+        let acquired: Option<String> = redis::cmd("SET")
+            .arg(&lock_key)
+            .arg(&token)
+            .arg("NX")
+            .arg("PX")
+            .arg(30_000)
+            .query(&mut conn)
+            .map_err(db)?;
+        if acquired.is_none() {
+            // Another instance is rotating; it will publish the successor.
+            return Ok(());
+        }
+        let result = f();
+        let _: std::result::Result<i64, redis::RedisError> = redis::Script::new(
+            "if redis.call('GET', KEYS[1]) == ARGV[1] then \
+             return redis.call('DEL', KEYS[1]) else return 0 end",
+        )
+        .key(&lock_key)
+        .arg(&token)
+        .invoke(&mut conn);
+        result
     }
 }

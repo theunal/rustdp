@@ -41,7 +41,7 @@ impl DataProtectionBuilder {
         self.app = name.into();
         self
     }
-    /// Default 90 days, minimum 7.
+    /// How long each key stays active after activation. Default 90 days, minimum 7.
     pub fn key_lifetime(mut self, lifetime: Duration) -> Self {
         self.options.lifetime = lifetime;
         self
