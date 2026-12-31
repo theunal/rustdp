@@ -8,6 +8,8 @@ pub enum Error {
     Storage(String),
     #[error("key encryption: {0}")]
     Encryptor(String),
+    #[error("key resolver: {0}")]
+    Resolver(String),
     #[error("configuration: {0}")]
     Config(&'static str),
     #[error("payload is invalid or was tampered with")]

@@ -297,6 +297,57 @@ impl<T: KeyEscrowSink + ?Sized> KeyEscrowSink for Arc<T> {
     }
 }
 
+/// Raw key material and metadata returned by a [`KeyResolver`].
+pub struct ResolvedKey {
+    pub created: SystemTime,
+    pub activates: SystemTime,
+    pub expires: SystemTime,
+    pub algorithm: Algorithm,
+    pub secret: Vec<u8>,
+    pub revoked: bool,
+}
+
+impl ResolvedKey {
+    pub fn new(
+        secret: impl Into<Vec<u8>>,
+        algorithm: Algorithm,
+        created: SystemTime,
+        activates: SystemTime,
+        expires: SystemTime,
+    ) -> Self {
+        Self {
+            created,
+            activates,
+            expires,
+            algorithm,
+            secret: secret.into(),
+            revoked: false,
+        }
+    }
+}
+
+/// Equivalent of `IKeyResolver`: resolves key ids missing from the local key ring.
+///
+/// The resolved key is used only to unprotect existing payloads; new payloads are
+/// always protected with the local key ring. Results are not cached, so external
+/// revocation and changes are observed on the next lookup. Return `Ok(None)` when
+/// the key is unknown, or `Err(...)` when the external store could not be queried.
+pub trait KeyResolver: Send + Sync {
+    fn resolve(&self, id: &KeyId) -> Result<Option<ResolvedKey>>;
+}
+
+impl<T: KeyResolver + ?Sized> KeyResolver for Arc<T> {
+    fn resolve(&self, id: &KeyId) -> Result<Option<ResolvedKey>> {
+        (**self).resolve(id)
+    }
+}
+
+impl<T: KeyResolver + ?Sized> KeyResolver for Box<T> {
+    fn resolve(&self, id: &KeyId) -> Result<Option<ResolvedKey>> {
+        (**self).resolve(id)
+    }
+}
+
 struct State {
     keys: HashMap<KeyId, Arc<Key>>,
     /// Only grows: deleting a revocation record does not un-revoke in a running instance.
@@ -352,6 +403,7 @@ pub(crate) struct Ring {
     /// The first one signs new records; all of them may verify.
     integrity: Vec<IntegrityKey>,
     escrow: Vec<Box<dyn KeyEscrowSink>>,
+    resolver: Option<Box<dyn KeyResolver>>,
     custom: HashMap<String, Arc<dyn AuthenticatedEncryptor>>,
     options: Options,
     pub clock: Clock,
@@ -364,11 +416,13 @@ pub(crate) struct Ring {
 }
 
 impl Ring {
+    #[allow(clippy::too_many_arguments)]
     pub fn open(
         repo: Box<dyn KeyRepository>,
         encryptors: Vec<Box<dyn KeyEncryptor>>,
         integrity: Vec<IntegrityKey>,
         escrow: Vec<Box<dyn KeyEscrowSink>>,
+        resolver: Option<Box<dyn KeyResolver>>,
         custom: HashMap<String, Arc<dyn AuthenticatedEncryptor>>,
         options: Options,
         clock: Clock,
@@ -387,6 +441,7 @@ impl Ring {
             encryptors,
             integrity,
             escrow,
+            resolver,
             custom,
             options,
             clock,
@@ -673,21 +728,72 @@ impl Ring {
         if let Some(k) = cached() {
             return Ok(k);
         }
-        // wait for a load in progress, then reload at most once per `miss_refresh`
-        let _l = self.loader.lock().unwrap();
-        if let Some(k) = cached() {
+        {
+            // wait for a load in progress, then reload at most once per `miss_refresh`
+            let _l = self.loader.lock().unwrap();
+            if let Some(k) = cached() {
+                return Ok(k);
+            }
+            let due = {
+                let s = self.state.read().unwrap();
+                s.last_miss
+                    .is_none_or(|t| t.elapsed() >= self.options.miss_refresh)
+            };
+            if due {
+                self.state.write().unwrap().last_miss = Some(Instant::now());
+                self.reload_locked()?;
+            }
+            if let Some(k) = cached() {
+                return Ok(k);
+            }
+        }
+        if let Some(k) = self.resolve(id)? {
             return Ok(k);
         }
-        let due = {
-            let s = self.state.read().unwrap();
-            s.last_miss
-                .is_none_or(|t| t.elapsed() >= self.options.miss_refresh)
+        Err(Error::Invalid)
+    }
+
+    fn resolve(&self, id: &KeyId) -> Result<Option<Arc<Key>>> {
+        let Some(resolver) = &self.resolver else {
+            return Ok(None);
         };
-        if due {
-            self.state.write().unwrap().last_miss = Some(Instant::now());
-            self.reload_locked()?;
+        let Some(resolved) = resolver.resolve(id)? else {
+            return Ok(None);
+        };
+        let ResolvedKey {
+            created,
+            activates,
+            expires,
+            algorithm,
+            secret,
+            revoked,
+        } = resolved;
+        let secret = Zeroizing::new(secret);
+        if secret.is_empty() {
+            return Err(Error::Resolver(
+                "resolved key secret cannot be empty".into(),
+            ));
         }
-        cached().ok_or(Error::Invalid)
+        let invalid_date = || Error::Resolver("resolved key has a date before 1970".into());
+        let created = secs(created).map_err(|_| invalid_date())?;
+        let activates = secs(activates).map_err(|_| invalid_date())?;
+        let expires = secs(expires).map_err(|_| invalid_date())?;
+        if expires <= activates {
+            return Err(Error::Resolver(
+                "resolved key must expire after it activates".into(),
+            ));
+        }
+        Ok(Some(Arc::new(Key {
+            id: *id,
+            created,
+            activates,
+            expires,
+            algorithm,
+            encryptor: "resolver".into(),
+            secret,
+            revoked_at: revoked.then(|| self.now()),
+            revoked: revoked.then(|| "resolved key is revoked".into()),
+        })))
     }
 
     fn create(&self, activates: u64, expires: u64) -> Result<KeyId> {

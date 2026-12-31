@@ -71,7 +71,7 @@ Durumlar: `[x]` tamam, `[~]` kısmi / bilinçli sınırlı, `[ ]` yok, `[–]` k
 - [x] `reload` sırasında gerçek değişiklikte revision artışı
 - [x] `.NET Guid` uyumlu key id: 16 byte, `Guid.ToByteArray()` mixed-endian düzeni; `to_guid_string` / `format_key_id` ve `parse_key_id` (`D`/`N`/`B`/`P`)
 - [x] Yeni key id'leri UUID v4 rastgele; yeni kayıtlar GUID string ile yazılır, eski Base64URL id'li kayıtlar okunmaya devam eder
-- [ ] Dış `IKeyResolver` arayüzü (ör. harici depodan key id ile anahtar çözme)
+- [x] Dış `KeyResolver` arayüzü (.NET `IKeyResolver` karşılığı; `.key_resolver(...)`, yalnızca unprotect, cache yok, yerel anahtar öncelikli, revoked/geçersiz anahtar doğrulaması)
 - [–] .NET key ring XML dosya biçimi / `KeyRingProvider` iç yapısıyla birebir eşleşme
 
 ## 4. Anahtarın diskte/DB'de korunması (KeyEncryptor)
@@ -157,7 +157,7 @@ Durumlar: `[x]` tamam, `[~]` kısmi / bilinçli sınırlı, `[ ]` yok, `[–]` k
 - [x] Fail-closed kayıt doğrulama ve bilinmeyen algoritma davranışı
 - [x] Windows'ta DPAPI/DPAPI-NG ve dosya ACL testleri (CI'da `windows-latest` job'u)
 - [x] Fuzz hedefi (`fuzz/fuzz_targets/untrusted.rs`) ve derlenebilir `fuzz` manifest'i
-- [x] Kapsamlı birim/entegrasyon/dayanıklılık testleri (44 test, tüm özelliklerle)
+- [x] Kapsamlı birim/entegrasyon/dayanıklılık testleri (49 test, tüm özelliklerle)
 - [x] CI: yalnızca `v*` tag push'unda çalışır; fmt, clippy `-D warnings`, testler, MSRV, Windows testleri, Redis + PostgreSQL servisleri, TLS'li PostgreSQL job'u
 - [ ] `cargo audit` / `cargo deny` / `cargo machete` tedarik zinciri otomasyonunun CI'ya eklenmesi
 
@@ -186,6 +186,7 @@ Durumlar: `[x]` tamam, `[~]` kısmi / bilinçli sınırlı, `[ ]` yok, `[–]` k
 - [x] PostgreSQL TLS bağlantı testi (CI'da kendinden imzalı sertifikalı PostgreSQL container'ıyla çalışır)
 - [x] Dayanıklılık: kesinti, stale cache, eşzamanlı rotasyon, bozuk kayıt, iptal yayılımı
 - [x] .NET GUID byte düzeni/formatlama testleri, yeni UUID v4 kimlikler ve eski Base64 key/revocation uyumluluğu
+- [x] Harici `KeyResolver` testleri (token çözme, cache yok, yerel öncelik, eksik/hatalı/revoked/geçersiz anahtar)
 
 ## Özet
 
@@ -193,4 +194,4 @@ Durumlar: `[x]` tamam, `[~]` kısmi / bilinçli sınırlı, `[ ]` yok, `[–]` k
 
 **Bilinçli olarak eksik bırakılanlar:** .NET wire/XML format uyumu, bulut SDK'ları, tam ASP.NET Core web/middleware paritesi, DI/IOptions entegrasyonu.
 
-**Sonraki mantıklı adımlar:** `IKeyResolver` benzeri harici anahtar çözme kancası, hazır bulut deposu/encryptor companion crate'leri, cookie consent/policy katmanı, genişletilmiş antiforgery crate'i ve CI'ya `cargo audit` eklenmesi.
+**Sonraki mantıklı adımlar:** Hazır bulut deposu/encryptor companion crate'leri, cookie consent/policy katmanı, genişletilmiş antiforgery crate'i ve CI'ya `cargo audit` eklenmesi.

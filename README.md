@@ -29,6 +29,12 @@ provider.key_manager().revoke_all("key compromised")?;
 - **Key escrow:** Implement `KeyEscrowSink` and add it with `.add_escrow_sink(...)`.
   Raw key material is delivered to all sinks before being written to disk; if any sink
   returns an error, the key is not created.
+- **External key resolution:** Implement `KeyResolver` (the .NET `IKeyResolver`
+  equivalent) and register it with `.key_resolver(...)`. It is consulted only when a key
+  id is missing from the local key ring and is used only for `unprotect`; new payloads
+  always use the local ring. Results are not cached, local keys take precedence, and a
+  resolver returning `Some(ResolvedKey { revoked: true, ... })` is rejected by normal
+  `unprotect` while remaining available to `dangerous_unprotect`.
 - **Key IDs:** `KeyId` uses the 16-byte .NET `Guid.ToByteArray()` layout. Use
   `id.to_guid_string()` / `format_key_id(&id)` for lowercase hyphenated GUIDs and
   `parse_key_id(...)` for `D`, `N`, `B`, or `P` GUID input. New keys use random UUID v4

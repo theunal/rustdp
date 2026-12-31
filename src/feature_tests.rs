@@ -25,6 +25,56 @@ fn dir() -> PathBuf {
     std::env::temp_dir().join(format!("dp-feature-{:x}", u128::from_le_bytes(random())))
 }
 
+struct FnResolver<F>(F);
+
+impl<F> KeyResolver for FnResolver<F>
+where
+    F: Fn(&KeyId) -> Result<Option<ResolvedKey>> + Send + Sync,
+{
+    fn resolve(&self, id: &KeyId) -> Result<Option<ResolvedKey>> {
+        (self.0)(id)
+    }
+}
+
+/// Creates a token in one provider and extracts the key needed to resolve it elsewhere.
+fn external_token(kek: [u8; 32]) -> (Vec<u8>, KeyId, ResolvedKey) {
+    let repo = Arc::new(MemoryRepository::default());
+    let source = DataProtectionProvider::builder(repo.clone(), KekEncryptor::new(kek))
+        .build()
+        .unwrap();
+    let token = source.create_protector("p").protect(b"external").unwrap();
+    let raw = repo.load().unwrap().remove(0);
+    let signed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    let body: serde_json::Value = serde_json::from_str(signed["body"].as_str().unwrap()).unwrap();
+    let id_text = body["id"].as_str().unwrap();
+    let id = parse_key_id(id_text).unwrap();
+    let algorithm: Algorithm = serde_json::from_value(body["algorithm"].clone()).unwrap();
+    let created = body["created"].as_u64().unwrap();
+    let activates = body["activates"].as_u64().unwrap();
+    let expires = body["expires"].as_u64().unwrap();
+    let aad = format!(
+        "dp2|{id_text}|{created}|{activates}|{expires}|{algorithm:?}|{}",
+        body["encryptor"].as_str().unwrap()
+    );
+    let blob = B64.decode(body["secret"].as_str().unwrap()).unwrap();
+    let secret = KekEncryptor::new(kek)
+        .decrypt(&blob, aad.as_bytes())
+        .unwrap()
+        .to_vec();
+    let to_time = |secs| UNIX_EPOCH + Duration::from_secs(secs);
+    (
+        token,
+        id,
+        ResolvedKey::new(
+            secret,
+            algorithm,
+            to_time(created),
+            to_time(activates),
+            to_time(expires),
+        ),
+    )
+}
+
 #[test]
 fn all_builtin_algorithms_roundtrip_and_fail_closed() {
     use Algorithm as A;
@@ -813,6 +863,124 @@ fn legacy_base64_key_and_revocation_still_work() {
     assert!(matches!(
         again.create_protector("legacy").unprotect(&token),
         Err(Error::Revoked)
+    ));
+}
+
+#[test]
+fn key_resolver_resolves_external_keys_without_caching() {
+    let (token, id, resolved) = external_token([71; 32]);
+    let calls = Arc::new(AtomicU64::new(0));
+    let calls_seen = calls.clone();
+    let resolver = Arc::new(FnResolver(move |requested: &KeyId| {
+        calls_seen.fetch_add(1, SeqCst);
+        if *requested != id {
+            return Ok(None);
+        }
+        Ok(Some(ResolvedKey {
+            created: resolved.created,
+            activates: resolved.activates,
+            expires: resolved.expires,
+            algorithm: resolved.algorithm.clone(),
+            secret: resolved.secret.clone(),
+            revoked: resolved.revoked,
+        }))
+    }));
+    let provider =
+        DataProtectionProvider::builder(MemoryRepository::default(), KekEncryptor::new([72; 32]))
+            .key_resolver(resolver)
+            .build()
+            .unwrap();
+    let protector = provider.create_protector("p");
+    assert_eq!(protector.unprotect(&token).unwrap(), b"external");
+    assert_eq!(calls.load(SeqCst), 1);
+    assert_eq!(protector.unprotect(&token).unwrap(), b"external");
+    assert_eq!(calls.load(SeqCst), 2);
+
+    let local = protector.protect(b"local").unwrap();
+    assert_eq!(protector.unprotect(&local).unwrap(), b"local");
+    assert_eq!(
+        calls.load(SeqCst),
+        2,
+        "local keys must not call the resolver"
+    );
+}
+
+#[test]
+fn key_resolver_missing_error_revoked_and_invalid_keys() {
+    let (token, id, resolved) = external_token([73; 32]);
+    let make = |resolver: Box<dyn KeyResolver>| {
+        DataProtectionProvider::builder(MemoryRepository::default(), KekEncryptor::new([74; 32]))
+            .key_resolver(resolver)
+            .build()
+            .unwrap()
+            .create_protector("p")
+    };
+    let clone_key = |revoked: bool| ResolvedKey {
+        created: resolved.created,
+        activates: resolved.activates,
+        expires: resolved.expires,
+        algorithm: resolved.algorithm.clone(),
+        secret: resolved.secret.clone(),
+        revoked,
+    };
+
+    let missing = make(Box::new(FnResolver(|_: &KeyId| Ok(None))));
+    assert!(matches!(missing.unprotect(&token), Err(Error::Invalid)));
+
+    let failing = make(Box::new(FnResolver(|_: &KeyId| {
+        Err(Error::Resolver("external store unavailable".into()))
+    })));
+    assert!(matches!(
+        failing.unprotect(&token),
+        Err(Error::Resolver(message)) if message == "external store unavailable"
+    ));
+
+    let revoked_key = clone_key(true);
+    let revoked = make(Box::new(FnResolver(move |requested: &KeyId| {
+        Ok((*requested == id).then(|| ResolvedKey {
+            created: revoked_key.created,
+            activates: revoked_key.activates,
+            expires: revoked_key.expires,
+            algorithm: revoked_key.algorithm.clone(),
+            secret: revoked_key.secret.clone(),
+            revoked: true,
+        }))
+    })));
+    assert!(matches!(revoked.unprotect(&token), Err(Error::Revoked)));
+    let unprotected = revoked.dangerous_unprotect(&token, true).unwrap();
+    assert_eq!(unprotected.data, b"external");
+    assert!(unprotected.was_revoked);
+    assert!(unprotected.requires_migration);
+
+    let created = resolved.created;
+    let activates = resolved.activates;
+    let expires = resolved.expires;
+    let empty_secret = make(Box::new(FnResolver(move |_: &KeyId| {
+        Ok(Some(ResolvedKey::new(
+            Vec::new(),
+            Algorithm::Aes256Gcm,
+            created,
+            activates,
+            expires,
+        )))
+    })));
+    assert!(matches!(
+        empty_secret.unprotect(&token),
+        Err(Error::Resolver(_))
+    ));
+
+    let bad_dates = make(Box::new(FnResolver(move |_: &KeyId| {
+        Ok(Some(ResolvedKey::new(
+            vec![1; 32],
+            Algorithm::Aes256Gcm,
+            created,
+            activates,
+            activates,
+        )))
+    })));
+    assert!(matches!(
+        bad_dates.unprotect(&token),
+        Err(Error::Resolver(_))
     ));
 }
 

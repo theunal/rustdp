@@ -13,7 +13,7 @@ use crate::{
     Algorithm, EncryptionAlgorithm, Error, KeyManager, Result, ValidationAlgorithm,
     crypto::{self, AuthenticatedEncryptor, subkey_len},
     encryptor::{KekEncryptor, KeyEncryptor},
-    keys::{Clock, DAY, Key, KeyEscrowSink, KeyId, Options, Ring, system_clock},
+    keys::{Clock, DAY, Key, KeyEscrowSink, KeyId, KeyResolver, Options, Ring, system_clock},
     repository::{FileRepository, KeyRepository, MemoryRepository},
 };
 
@@ -26,6 +26,7 @@ pub struct DataProtectionBuilder {
     repo: Box<dyn KeyRepository>,
     encryptors: Vec<Box<dyn KeyEncryptor>>,
     escrow: Vec<Box<dyn KeyEscrowSink>>,
+    resolver: Option<Box<dyn KeyResolver>>,
     custom: HashMap<String, Arc<dyn AuthenticatedEncryptor>>,
     options: Options,
     app: String,
@@ -68,6 +69,12 @@ impl DataProtectionBuilder {
     /// Receives raw key material before a new key is persisted.
     pub fn add_escrow_sink(mut self, sink: impl KeyEscrowSink + 'static) -> Self {
         self.escrow.push(Box::new(sink));
+        self
+    }
+    /// Equivalent of `IKeyResolver`: resolves key ids missing from the local key ring
+    /// so existing payloads can still be unprotected. Replaces any previous resolver.
+    pub fn key_resolver(mut self, resolver: impl KeyResolver + 'static) -> Self {
+        self.resolver = Some(Box::new(resolver));
         self
     }
     pub fn disable_automatic_key_generation(mut self) -> Self {
@@ -134,6 +141,7 @@ impl DataProtectionBuilder {
             self.encryptors,
             integrity,
             self.escrow,
+            self.resolver,
             self.custom,
             self.options,
             self.clock,
@@ -161,6 +169,7 @@ impl DataProtectionProvider {
             repo: Box::new(repo),
             encryptors: vec![Box::new(encryptor)],
             escrow: Vec::new(),
+            resolver: None,
             custom: HashMap::new(),
             options: Options::default(),
             app: String::new(),

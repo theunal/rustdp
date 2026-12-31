@@ -10,7 +10,8 @@ pub use crypto::AuthenticatedEncryptor;
 pub use error::{Error, Result};
 pub use keys::{
     Algorithm, EncryptionAlgorithm, EscrowedKey, KeyEscrowSink, KeyId, KeyIdExt, KeyInfo,
-    KeyManager, KeyStatus, ValidationAlgorithm, format_key_id, parse_key_id,
+    KeyManager, KeyResolver, KeyStatus, ResolvedKey, ValidationAlgorithm, format_key_id,
+    parse_key_id,
 };
 pub use protector::{
     DataProtectionBuilder, DataProtectionProvider, DataProtector, TimeLimitedDataProtector,
