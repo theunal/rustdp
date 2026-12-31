@@ -4,6 +4,12 @@ version = "0.2.0"
 edition = "2024"
 rust-version = "1.100.1"
 description = "ASP.NET Core Data Protection style encryption with a managed key ring"
+repository = "https://github.com/theunal/rustdp"
+documentation = "https://docs.rs/rustdp"
+readme = "README.md"
+license = "MIT OR Apache-2.0"
+keywords = ["encryption", "data-protection", "security", "aspnet"]
+categories = ["cryptography", "authentication"]
 
 [features]
 default = []
