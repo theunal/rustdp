@@ -5,69 +5,71 @@ use std::time::Duration;
 use rustdp::{DataProtectionProvider, encryptor::KekEncryptor, repository::FileRepository};
 
 let provider = DataProtectionProvider::builder(FileRepository::new("keys")?, KekEncryptor::new(kek))
-    .application_name("magaza")
+    .application_name("store")
     .key_lifetime(Duration::from_secs(30 * 86400))
     .build()?;
 
-let p = provider.create_protector("sifre-sifirlama");
-let token = p.to_time_limited().protect_str("kullanici-42", Duration::from_secs(3600))?;
+let p = provider.create_protector("password-reset");
+let token = p.to_time_limited().protect_str("user-42", Duration::from_secs(3600))?;
 let user = p.to_time_limited().unprotect_str(&token)?;
 
-provider.key_manager().revoke_all("anahtar sizdi")?;
+provider.key_manager().revoke_all("key compromised")?;
 ```
 
-## Özellikler
+## Features
 
-- **Şifreleme algoritmaları:** `Aes128/192/256-GCM`, `ChaCha20Poly1305` ve
+- **Encryption algorithms:** `Aes128/192/256-GCM`, `ChaCha20Poly1305`, and
   `Aes128/192/256-CBC + HMAC-SHA256/SHA512` (encrypt-then-MAC, PKCS#7).
-  `builder.cryptographic_algorithms(encryption, validation)` veya `.algorithm(Algorithm::...)`.
-  Varsayılan `Aes256Gcm`'dir; eski kayıtlar ve token biçimi değişmez.
-- **Özel algoritmalar:** `AuthenticatedEncryptor` trait'ini uygulayıp
-  `.custom_algorithm(...)` ile kaydedin, yeni anahtarlar için
-  `.algorithm(Algorithm::Custom("ad".into()))` seçin. Tanımsız algoritma kayıt/token
-  açılmaz (fail closed).
-- **Anahtar escrow:** `KeyEscrowSink` uygulayıp `.add_escrow_sink(...)` ekleyin.
-  Ham anahtar diske yazılmadan önce tüm sink'lere verilir; bir sink hata dönerse
-  anahtar oluşturulmaz.
-- **İptal ve değişiklik takibi:** `KeyInfo.revoked_at`, `revoked_at` alanlı iptal
-  kayıtları, `KeyManager::revoke_all_before(tarih, neden)`,
-  `KeyManager::revision()` ve `KeyManager::wait_for_change(surum, zaman_asimi)`.
-- **Anahtar şifreleyiciler:** `KekEncryptor`, `CertificateEncryptor`
-  (PEM ve `.from_pkcs12` / `.from_pkcs12_file`), Windows DPAPI (`DpapiEncryptor`),
-  Windows DPAPI-NG (`DpapiNgEncryptor`, `dpapi-ng` özelliği).
-- **Depolar:** `MemoryRepository`, `FileRepository` (Windows'ta dizin, yeni ve
-  önceden var olan kayıt dosyaları geçerli kullanıcıya özel ACL ile korunur),
-  `SqliteRepository`, `RedisRepository`, `PostgresRepository` (URL'deki
-  `sslmode` ile TLS; özel CA/mTLS için `PostgresRepository::with_tls_connector`).
-  Ağır bulut SDK'ları ayrı crate'lerde `KeyRepository` / `KeyEncryptor` olarak
-  uygulanabilir.
-- **Web yardımcıları:** `ProtectedCookie` ve `ProtectedCookie::with_options`
-  (`SameSite`, `Secure`, `HttpOnly`, `Path`, `Domain`, `Max-Age`); `Path` ve
-  `Domain` başlık enjeksiyonuna karşı doğrulanır. Varsayılan öznitelikler
-  değişmedi. Antiforgery API'si aynı kaldı.
+  Use `builder.cryptographic_algorithms(encryption, validation)` or `.algorithm(Algorithm::...)`.
+  The default is `Aes256Gcm`; existing records and the token format remain unchanged.
+- **Custom algorithms:** Implement the `AuthenticatedEncryptor` trait and register it with
+  `.custom_algorithm(...)`, then select it for new keys with
+  `.algorithm(Algorithm::Custom("name".into()))`. Undefined algorithms are never used to
+  create or open records (fail closed).
+- **Key escrow:** Implement `KeyEscrowSink` and add it with `.add_escrow_sink(...)`.
+  Raw key material is delivered to all sinks before being written to disk; if any sink
+  returns an error, the key is not created.
+- **Revocation and change tracking:** `KeyInfo.revoked_at`, revocation records with a
+  `revoked_at` field, `KeyManager::revoke_all_before(date, reason)`,
+  `KeyManager::revision()`, and `KeyManager::wait_for_change(revision, timeout)`.
+- **Key encryptors:** `KekEncryptor`, `CertificateEncryptor`
+  (PEM and `.from_pkcs12` / `.from_pkcs12_file`), Windows DPAPI (`DpapiEncryptor`),
+  and Windows DPAPI-NG (`DpapiNgEncryptor`, `dpapi-ng` feature).
+- **Repositories:** `MemoryRepository`, `FileRepository` (on Windows, the directory,
+  new record files, and pre-existing record files are protected with a current-user-only ACL),
+  `SqliteRepository`, `RedisRepository`, and `PostgresRepository` (TLS via `sslmode` in the
+  URL; use `PostgresRepository::with_tls_connector` for a custom CA or mTLS).
+  Heavy cloud SDKs can be implemented in separate crates as `KeyRepository` / `KeyEncryptor`.
+- **Web helpers:** `ProtectedCookie` and `ProtectedCookie::with_options`
+  (`SameSite`, `Secure`, `HttpOnly`, `Path`, `Domain`, `Max-Age`); `Path` and
+  `Domain` are validated against header injection. Default attributes are unchanged.
+  The antiforgery API remains the same.
 
-Özellik bayrakları: `sqlite`, `redis`, `postgres`, `certificate`,
-`dpapi` (yalnızca Windows), `dpapi-ng` (yalnızca Windows).
+Feature flags: `sqlite`, `redis`, `postgres`, `certificate`,
+`dpapi` (Windows only), `dpapi-ng` (Windows only).
 
-## Bilinmesi gerekenler
-- 0.1 ve 0.2 öncesi anahtar kayıtları okunamaz (kayıtlar HMAC ile imzalı).
-- İptal gecikmesi: normalde en çok `refresh_interval` (5 dk), depo kesintisinde en çok
-  `refresh_interval + max_stale` (20 dk). Acilse her örnekte `refresh()` çağırın.
-  Başka bir örneğin yaptığı değişiklikler yerel `wait_for_change` uyandırmaz;
-  `refresh()` gerektirir.
-- Bozuk ya da imzasız tek bir kayıt tüm işlemleri durdurur (bilinçli, fail closed).
-- KEK / sertifika değiştirirken eskisini, onunla yazılmış kayıtlar durduğu sürece
-  `add_decryptor` ile tutun. DPAPI ve DPAPI-NG `integrity_key` ister.
-- İmza, silinen iptal kaydını yakalayamaz. Çalışan örnek iptali hatırlar, yeni başlayan bilemez.
-- Loglar `tracing` ile yazılır; uygulamanızda bir subscriber kurun. Sırlar loglanmaz.
-- Bilinmeyen anahtar için yeniden yükleme 5 saniyede bir yapılır.
-- `tests/test-key.pem` ve `tests/test-cert.pfx` yalnızca test içindir.
+## Things to know
+- Key records from versions before 0.1 and 0.2 cannot be read (records are HMAC-signed).
+- Revocation delay: normally at most `refresh_interval` (5 minutes), and during a
+  storage outage at most `refresh_interval + max_stale` (20 minutes). For immediate
+  revocation, call `refresh()` on each instance.
+  Changes made by another instance do not wake up a local `wait_for_change`;
+  they require `refresh()`.
+- A single corrupt or unsigned record halts all operations (intentional, fail closed).
+- When rotating a KEK or certificate, keep the old one with `add_decryptor` while
+  records written with it still exist. DPAPI and DPAPI-NG require an `integrity_key`.
+- The signature cannot detect a deleted revocation record. A running instance remembers
+  the revocation, but a newly started instance cannot.
+- Logs are written via `tracing`; configure a subscriber in your application. Secrets are
+  never logged.
+- Unknown keys trigger a reload at most once every 5 seconds.
+- `tests/test-key.pem` and `tests/test-cert.pfx` are for tests only.
 
-## Komutlar
+## Commands
 ```
 cargo test --features sqlite,redis,certificate,postgres,dpapi,dpapi-ng
-# redis için DP_REDIS_URL, PostgreSQL için DP_POSTGRES_URL
-# PostgreSQL TLS testi için DP_POSTGRES_TLS_URL ve DP_POSTGRES_TLS_CA
+# For Redis use DP_REDIS_URL; for PostgreSQL use DP_POSTGRES_URL
+# For the PostgreSQL TLS test use DP_POSTGRES_TLS_URL and DP_POSTGRES_TLS_CA
 cargo bench
 cargo audit
 cargo +nightly fuzz run untrusted
