@@ -338,7 +338,7 @@ jobs:
 
       - name: Fuzz untrusted inputs
         working-directory: fuzz
-        run: cargo fuzz run untrusted -- -max_total_time=30 -max_len=4096
+        run: cargo fuzz run --target x86_64-unknown-linux-gnu untrusted -- -max_total_time=30 -max_len=4096
 
   msrv:
     name: Check MSRV (1.100.1)

@@ -171,7 +171,8 @@ Durumlar: `[x]` tamam, `[~]` kısmi / bilinçli sınırlı, `[ ]` yok, `[–]` k
 - [x] `v0.2.0` yayınlandı (tag push → testler → verify-release → publish başarılı)
 - [x] `v0.3.0` yayınlandı (GUID key id, dış `KeyResolver`, dosya/DB escrow sink'leri, tedarik zinciri kontrolleri)
 - [x] `v0.4.0` yayınlandı (Redis TLS/özel CA/mTLS, Windows Redis CI, Redis TLS job'u ve genişletilmiş Redis test kapsamı)
-- [x] `v0.4.1` hazırlandı (Redis `#insecure` reddi, kapsamlı test/CI genişletmesi, özellik matrisi, benchmark/fuzz smoke ve Redis test temizliği)
+- [x] `v0.4.1` tag'i oluşturuldu (Redis `#insecure` reddi, kapsamlı test/CI genişletmesi, özellik matrisi, benchmark/fuzz smoke ve Redis test temizliği); fuzz CI adımındaki hedef hatası nedeniyle yayınlanmadı
+- [x] `v0.4.2` hazırlandı (fuzz CI adımı `x86_64-unknown-linux-gnu` hedefiyle sabitlendi)
 - [x] CI branch push'ları ve pull request'lerde de çalışır; `verify-release` ve `publish` job'ları yalnızca `v*` tag push'unda tetiklenir
 
 ## 11. Test ve doğrulama özeti
@@ -202,7 +203,7 @@ Durumlar: `[x]` tamam, `[~]` kısmi / bilinçli sınırlı, `[ ]` yok, `[–]` k
 
 ## Özet
 
-**Tamamlanan çekirdek parite:** veri koruyucu API'leri, amaç izolasyonu, süreli koruma, genişletilmiş algoritma seti, custom algoritma, anahtar yaşam döngüsü, otomatik rotasyon, revizyon/uyandırma, escrow (dosya/SQLite/PostgreSQL sink'leri), dış `KeyResolver`, iptal tarihleri, dosya/SQLite/Redis/PostgreSQL depoları, KEK/sertifika/DPAPI/DPAPI-NG encryptor'ları, temel cookie seçenekleri ve antiforgery. Paketleme, lisans metadatası, branch/PR/tag CI, özellik matrisi, benchmark/fuzz smoke ve crates.io yayın akışı tamamlandı; `v0.4.0` yayınlandı, `v0.4.1` tag'i oluşturuldu.
+**Tamamlanan çekirdek parite:** veri koruyucu API'leri, amaç izolasyonu, süreli koruma, genişletilmiş algoritma seti, custom algoritma, anahtar yaşam döngüsü, otomatik rotasyon, revizyon/uyandırma, escrow (dosya/SQLite/PostgreSQL sink'leri), dış `KeyResolver`, iptal tarihleri, dosya/SQLite/Redis/PostgreSQL depoları, KEK/sertifika/DPAPI/DPAPI-NG encryptor'ları, temel cookie seçenekleri ve antiforgery. Paketleme, lisans metadatası, branch/PR/tag CI, özellik matrisi, benchmark/fuzz smoke ve crates.io yayın akışı tamamlandı; `v0.4.0` yayınlandı, `v0.4.2` tag'i oluşturuldu.
 
 **Bilinçli olarak eksik bırakılanlar:** .NET wire/XML format uyumu, bulut SDK'ları, tam ASP.NET Core web/middleware paritesi, DI/IOptions entegrasyonu.
 
