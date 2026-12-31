@@ -159,7 +159,7 @@ Durumlar: `[x]` tamam, `[~]` kısmi / bilinçli sınırlı, `[ ]` yok, `[–]` k
 - [x] Windows'ta DPAPI/DPAPI-NG ve dosya ACL testleri (CI'da `windows-latest` job'u)
 - [x] Fuzz hedefi (`fuzz/fuzz_targets/untrusted.rs`), derlenebilir `fuzz` manifest'i ve CI'da nightly + `cargo-fuzz` ile 30 saniyelik fuzz smoke job'u
 - [x] Kapsamlı birim/entegrasyon/dayanıklılık testleri (68 test, tüm özelliklerle)
-- [x] CI: branch push'ları, PR'lar ve `v*` tag push'unda çalışır (release/publish yalnızca tag'de); fmt, clippy `-D warnings`, testler (tüm, varsayılan ve tek/çoklu özellik kombinasyonları), benchmark smoke (`cargo bench -- --test`), MSRV, Windows testleri (gerçek Redis sunucusuyla), Redis + PostgreSQL servisleri, TLS'li Redis (özel CA + mTLS) ve PostgreSQL job'ları, fuzz smoke, tedarik zinciri job'u; sunucu testleri CI'da eksik ortam değişkeninde sessizce atlanmaz
+- [x] CI: yalnızca `v*` tag push'unda çalışır; fmt, clippy `-D warnings`, testler (tüm, varsayılan ve tek/çoklu özellik kombinasyonları), benchmark smoke (`cargo bench -- --test`), MSRV, Windows testleri (gerçek Redis sunucusuyla), Redis + PostgreSQL servisleri, TLS'li Redis (özel CA + mTLS) ve PostgreSQL job'ları, fuzz smoke, tedarik zinciri job'u; sunucu testleri CI'da eksik ortam değişkeninde sessizce atlanmaz
 - [x] Tedarik zinciri otomasyonu: CI'da `cargo audit`, `cargo deny check` (`deny.toml`: advisory, lisans, ban, kaynak politikaları; Linux x64/arm64 + Windows hedefleri, tüm özellikler) ve `cargo machete`; `verify-release` bu job'a bağlı
 
 ## 10. Paketleme ve yayın
@@ -173,7 +173,7 @@ Durumlar: `[x]` tamam, `[~]` kısmi / bilinçli sınırlı, `[ ]` yok, `[–]` k
 - [x] `v0.4.0` yayınlandı (Redis TLS/özel CA/mTLS, Windows Redis CI, Redis TLS job'u ve genişletilmiş Redis test kapsamı)
 - [x] `v0.4.1` tag'i oluşturuldu (Redis `#insecure` reddi, kapsamlı test/CI genişletmesi, özellik matrisi, benchmark/fuzz smoke ve Redis test temizliği); fuzz CI adımındaki hedef hatası nedeniyle yayınlanmadı
 - [x] `v0.4.2` hazırlandı (fuzz CI adımı `x86_64-unknown-linux-gnu` hedefiyle sabitlendi)
-- [x] CI branch push'ları ve pull request'lerde de çalışır; `verify-release` ve `publish` job'ları yalnızca `v*` tag push'unda tetiklenir
+- [x] CI yalnızca `v*` tag push'unda tetiklenir; `verify-release` ve `publish` job'ları da tag push'una bağlıdır
 
 ## 11. Test ve doğrulama özeti
 
@@ -203,7 +203,7 @@ Durumlar: `[x]` tamam, `[~]` kısmi / bilinçli sınırlı, `[ ]` yok, `[–]` k
 
 ## Özet
 
-**Tamamlanan çekirdek parite:** veri koruyucu API'leri, amaç izolasyonu, süreli koruma, genişletilmiş algoritma seti, custom algoritma, anahtar yaşam döngüsü, otomatik rotasyon, revizyon/uyandırma, escrow (dosya/SQLite/PostgreSQL sink'leri), dış `KeyResolver`, iptal tarihleri, dosya/SQLite/Redis/PostgreSQL depoları, KEK/sertifika/DPAPI/DPAPI-NG encryptor'ları, temel cookie seçenekleri ve antiforgery. Paketleme, lisans metadatası, branch/PR/tag CI, özellik matrisi, benchmark/fuzz smoke ve crates.io yayın akışı tamamlandı; `v0.4.0` yayınlandı, `v0.4.2` tag'i oluşturuldu.
+**Tamamlanan çekirdek parite:** veri koruyucu API'leri, amaç izolasyonu, süreli koruma, genişletilmiş algoritma seti, custom algoritma, anahtar yaşam döngüsü, otomatik rotasyon, revizyon/uyandırma, escrow (dosya/SQLite/PostgreSQL sink'leri), dış `KeyResolver`, iptal tarihleri, dosya/SQLite/Redis/PostgreSQL depoları, KEK/sertifika/DPAPI/DPAPI-NG encryptor'ları, temel cookie seçenekleri ve antiforgery. Paketleme, lisans metadatası, tag bazlı CI, özellik matrisi, benchmark/fuzz smoke ve crates.io yayın akışı tamamlandı; `v0.4.0` yayınlandı, `v0.4.2` tag'i oluşturuldu.
 
 **Bilinçli olarak eksik bırakılanlar:** .NET wire/XML format uyumu, bulut SDK'ları, tam ASP.NET Core web/middleware paritesi, DI/IOptions entegrasyonu.
 
