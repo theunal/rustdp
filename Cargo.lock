@@ -1456,6 +1456,7 @@ dependencies = [
  "arcstr",
  "combine",
  "itoa",
+ "native-tls",
  "num-bigint 0.5.1",
  "percent-encoding",
  "ryu",

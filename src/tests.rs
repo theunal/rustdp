@@ -223,27 +223,6 @@ fn sqlite() {
     std::fs::remove_file(path).unwrap();
 }
 
-/// Needs a server: DP_REDIS_URL=redis://127.0.0.1:6390 cargo test --features redis
-#[cfg(feature = "redis")]
-#[test]
-fn redis() {
-    let Ok(url) = std::env::var("DP_REDIS_URL") else {
-        return;
-    };
-    let hash = format!("dp-test-{:x}", u64::from_le_bytes(random()));
-    let make = || {
-        DataProtectionProvider::builder(
-            RedisRepository::new(&url, &hash).unwrap(),
-            KekEncryptor::new([5; 32]),
-        )
-        .build()
-        .unwrap()
-        .create_protector("p")
-    };
-    let token = make().protect(b"v").unwrap();
-    assert_eq!(make().unprotect(&token).unwrap(), b"v");
-}
-
 #[cfg(feature = "certificate")]
 #[test]
 fn certificate() {

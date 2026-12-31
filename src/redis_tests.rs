@@ -1,0 +1,365 @@
+use std::{
+    env, fs,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering::SeqCst},
+    },
+    thread,
+    time::Duration,
+};
+
+use crate::{encryptor::KekEncryptor, repository::*, *};
+
+const DAY: Duration = Duration::from_secs(86_400);
+
+fn url() -> Option<String> {
+    env::var("DP_REDIS_URL").ok()
+}
+
+fn unique_hash() -> String {
+    format!("dp-redis-test-{:x}", u128::from_le_bytes(random()))
+}
+
+fn provider(url: &str, hash: &str, kek: u8) -> DataProtectionProvider {
+    DataProtectionProvider::builder(
+        RedisRepository::new(url, hash).unwrap(),
+        KekEncryptor::new([kek; 32]),
+    )
+    .build()
+    .unwrap()
+}
+
+fn cleanup(url: &str, hash: &str) {
+    let Ok(client) = redis::Client::open(url) else {
+        return;
+    };
+    let Ok(mut conn) = client.get_connection() else {
+        return;
+    };
+    let _: redis::RedisResult<i64> = redis::cmd("DEL").arg(hash).query(&mut conn);
+}
+
+fn cleanup_tls(url: &str, hash: &str, certificates: RedisTlsCertificates) {
+    let Ok(client) = redis::Client::build_with_tls(url, certificates) else {
+        return;
+    };
+    let Ok(mut conn) = client.get_connection() else {
+        return;
+    };
+    let _: redis::RedisResult<i64> = redis::cmd("DEL").arg(hash).query(&mut conn);
+}
+
+#[test]
+fn redis_roundtrip_isolation_and_fail_closed() {
+    let Some(url) = url() else {
+        return;
+    };
+    let hash = unique_hash();
+    let other = unique_hash();
+
+    let a = provider(&url, &hash, 5);
+    let token = a.create_protector("p").protect(b"v").unwrap();
+
+    let b = provider(&url, &hash, 5);
+    assert_eq!(b.create_protector("p").unprotect(&token).unwrap(), b"v");
+
+    // A different KEK cannot authenticate the stored key record.
+    let wrong = DataProtectionProvider::builder(
+        RedisRepository::new(&url, &hash).unwrap(),
+        KekEncryptor::new([6; 32]),
+    )
+    .build();
+    assert!(matches!(wrong, Err(Error::Tampered)));
+
+    // A different Redis hash is a separate key ring.
+    let isolated = provider(&url, &other, 5);
+    assert!(isolated.create_protector("p").unprotect(&token).is_err());
+
+    cleanup(&url, &hash);
+    cleanup(&url, &other);
+}
+
+#[test]
+fn redis_repository_store_load_overwrite_and_errors() {
+    let Some(url) = url() else {
+        return;
+    };
+    let hash = unique_hash();
+    let repo = RedisRepository::new(&url, &hash).unwrap();
+    assert!(repo.load().unwrap().is_empty());
+
+    repo.store("key-a", "one").unwrap();
+    repo.store("key-b", "two").unwrap();
+    let mut records = repo.load().unwrap();
+    records.sort();
+    assert_eq!(records, ["one".to_string(), "two".to_string()]);
+
+    repo.store("key-a", "updated").unwrap();
+    let mut records = repo.load().unwrap();
+    records.sort();
+    assert_eq!(records, ["two".to_string(), "updated".to_string()]);
+
+    let unreachable = RedisRepository::new("redis://127.0.0.1:1", &hash).unwrap();
+    assert!(matches!(unreachable.load(), Err(Error::Storage(_))));
+    assert!(matches!(
+        unreachable.store("x", "y"),
+        Err(Error::Storage(_))
+    ));
+    assert!(RedisRepository::new("not a redis url", &hash).is_err());
+
+    cleanup(&url, &hash);
+}
+
+#[test]
+fn redis_revocation_propagates_and_persists() {
+    let Some(url) = url() else {
+        return;
+    };
+    let hash = unique_hash();
+    let a = provider(&url, &hash, 12);
+    let b = provider(&url, &hash, 12);
+    let sa = a.create_protector("p");
+    let sb = b.create_protector("p");
+    let token = sa.protect(b"v").unwrap();
+    assert_eq!(sb.unprotect(&token).unwrap(), b"v");
+
+    a.key_manager().revoke_all("leak").unwrap();
+    b.key_manager().refresh().unwrap();
+    assert!(matches!(sb.unprotect(&token), Err(Error::Revoked)));
+    let unlocked = sb.dangerous_unprotect(&token, true).unwrap();
+    assert!(unlocked.was_revoked && unlocked.requires_migration);
+    assert_eq!(unlocked.data, b"v");
+
+    // A fresh instance sees the revocation record stored in Redis.
+    let c = provider(&url, &hash, 12);
+    assert!(matches!(
+        c.create_protector("p").unprotect(&token),
+        Err(Error::Revoked)
+    ));
+    // One key record plus one revocation record.
+    let records = RedisRepository::new(&url, &hash).unwrap().load().unwrap();
+    assert_eq!(records.len(), 2);
+
+    cleanup(&url, &hash);
+}
+
+#[test]
+fn redis_rotation_refresh_and_wait_for_change() {
+    let Some(url) = url() else {
+        return;
+    };
+    let hash = unique_hash();
+    let now = Arc::new(AtomicU64::new(1_000_000));
+    let make = |clock: Arc<AtomicU64>| {
+        let mut builder = DataProtectionProvider::builder(
+            RedisRepository::new(&url, &hash).unwrap(),
+            KekEncryptor::new([14; 32]),
+        )
+        .key_lifetime(DAY * 10)
+        .refresh_interval(Duration::from_millis(10))
+        .miss_refresh_interval(Duration::ZERO);
+        builder.clock = Arc::new(move || clock.load(SeqCst));
+        builder.build().unwrap()
+    };
+    let a = make(now.clone());
+    let b = make(now.clone());
+    let sa = a.create_protector("p");
+
+    let first = sa.protect(b"v1").unwrap();
+    b.key_manager().refresh().unwrap();
+    assert_eq!(b.create_protector("p").unprotect(&first).unwrap(), b"v1");
+
+    let since = b.key_manager().revision();
+    assert_eq!(
+        b.key_manager()
+            .wait_for_change(since, Duration::from_millis(10)),
+        since
+    );
+    let waiter = b.key_manager();
+    let handle = thread::spawn(move || waiter.wait_for_change(since, Duration::from_secs(5)));
+    thread::sleep(Duration::from_millis(30));
+
+    // Inside the propagation window A creates a successor but keeps using the old key.
+    now.fetch_add(9 * 86_400, SeqCst);
+    let second = sa.protect(b"v2").unwrap();
+    assert_eq!(first[4..20], second[4..20]);
+
+    // B picks up A's new key on refresh, which also wakes local waiters.
+    b.key_manager().refresh().unwrap();
+    let after = handle.join().unwrap();
+    assert!(after > since);
+    assert_eq!(b.create_protector("p").unprotect(&first).unwrap(), b"v1");
+    assert_eq!(b.create_protector("p").unprotect(&second).unwrap(), b"v2");
+    let keys = b.key_manager().keys().unwrap();
+    assert_eq!(keys.len(), 2);
+    assert!(keys.iter().any(|k| k.status == KeyStatus::Pending));
+    assert!(keys.iter().any(|k| k.status == KeyStatus::Active));
+
+    // After the old key expires, new payloads use the successor; old payloads still decrypt.
+    now.fetch_add(2 * 86_400, SeqCst);
+    let third = sa.protect(b"v3").unwrap();
+    assert_ne!(first[4..20], third[4..20]);
+    let old = sa.dangerous_unprotect(&first, false).unwrap();
+    assert!(old.requires_migration && !old.was_revoked);
+    assert_eq!(old.data, b"v1");
+
+    cleanup(&url, &hash);
+}
+
+#[test]
+fn redis_concurrent_instances_rotate() {
+    let Some(url) = url() else {
+        return;
+    };
+    let hash = unique_hash();
+    let now = Arc::new(AtomicU64::new(1_000_000));
+    let providers: Vec<_> = (0..2)
+        .map(|_| {
+            let clock = now.clone();
+            let mut builder = DataProtectionProvider::builder(
+                RedisRepository::new(&url, &hash).unwrap(),
+                KekEncryptor::new([15; 32]),
+            )
+            .key_lifetime(DAY * 10)
+            .refresh_interval(Duration::from_millis(5))
+            .miss_refresh_interval(Duration::ZERO);
+            builder.clock = Arc::new(move || clock.load(SeqCst));
+            builder.build().unwrap().create_protector("p")
+        })
+        .collect();
+
+    let mut history = Vec::new();
+    for _ in 0..10 {
+        let tokens: Vec<Vec<u8>> = thread::scope(|scope| {
+            let handles: Vec<_> = providers
+                .iter()
+                .map(|s| scope.spawn(|| s.protect(b"v").unwrap()))
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().unwrap())
+                .collect()
+        });
+        history.extend(tokens);
+        for token in &history {
+            for s in &providers {
+                assert_eq!(s.unprotect(token).unwrap(), b"v");
+            }
+        }
+        now.fetch_add(86_400, SeqCst);
+    }
+
+    let records = RedisRepository::new(&url, &hash).unwrap().load().unwrap();
+    assert!(
+        (1..=4).contains(&records.len()),
+        "unexpected key count {}",
+        records.len()
+    );
+
+    cleanup(&url, &hash);
+}
+
+#[test]
+fn redis_tls_custom_ca_and_system_root_rejection() {
+    let Ok(url) = env::var("DP_REDIS_TLS_URL") else {
+        return;
+    };
+    let Ok(ca) = env::var("DP_REDIS_TLS_CA") else {
+        return;
+    };
+    let hash = unique_hash();
+    let certs = || RedisTlsCertificates {
+        root_cert: Some(fs::read(&ca).unwrap()),
+        client_tls: None,
+    };
+    let make = || {
+        DataProtectionProvider::builder(
+            RedisRepository::with_tls_certificates(&url, &hash, certs()).unwrap(),
+            KekEncryptor::new([18; 32]),
+        )
+        .build()
+        .unwrap()
+    };
+
+    let a = make();
+    let token = a.create_protector("p").protect(b"tls").unwrap();
+    let b = make();
+    assert_eq!(b.create_protector("p").unprotect(&token).unwrap(), b"tls");
+    a.key_manager().revoke_all("tls leak").unwrap();
+    b.key_manager().refresh().unwrap();
+    assert!(matches!(
+        b.create_protector("p").unprotect(&token),
+        Err(Error::Revoked)
+    ));
+
+    // The default trust store must reject the test CA's self-signed server.
+    let system_roots = RedisRepository::new(&url, &hash).unwrap();
+    assert!(
+        DataProtectionProvider::builder(system_roots, KekEncryptor::new([18; 32]))
+            .build()
+            .is_err()
+    );
+
+    // Malformed CA PEM is rejected when the client is built.
+    let bad = RedisRepository::with_tls_certificates(
+        &url,
+        &hash,
+        RedisTlsCertificates {
+            root_cert: Some(b"not a certificate".to_vec()),
+            client_tls: None,
+        },
+    );
+    assert!(matches!(bad, Err(Error::Storage(_))));
+
+    cleanup_tls(&url, &hash, certs());
+}
+
+#[test]
+fn redis_tls_client_certificate() {
+    let Ok(url) = env::var("DP_REDIS_MTLS_URL") else {
+        return;
+    };
+    let Ok(ca) = env::var("DP_REDIS_TLS_CA") else {
+        return;
+    };
+    let Ok(cert) = env::var("DP_REDIS_MTLS_CERT") else {
+        return;
+    };
+    let Ok(key) = env::var("DP_REDIS_MTLS_KEY") else {
+        return;
+    };
+    let hash = unique_hash();
+    let certs = || RedisTlsCertificates {
+        root_cert: Some(fs::read(&ca).unwrap()),
+        client_tls: Some(RedisClientTlsConfig {
+            client_cert: fs::read(&cert).unwrap(),
+            client_key: fs::read(&key).unwrap(),
+        }),
+    };
+
+    let repo = RedisRepository::with_tls_certificates(&url, &hash, certs()).unwrap();
+    let provider = DataProtectionProvider::builder(repo, KekEncryptor::new([19; 32]))
+        .build()
+        .unwrap();
+    let protector = provider.create_protector("p");
+    let token = protector.protect(b"mtls").unwrap();
+    assert_eq!(protector.unprotect(&token).unwrap(), b"mtls");
+
+    // The same server rejects a client that does not present the certificate.
+    let no_client = RedisRepository::with_tls_certificates(
+        &url,
+        &hash,
+        RedisTlsCertificates {
+            root_cert: Some(fs::read(&ca).unwrap()),
+            client_tls: None,
+        },
+    )
+    .unwrap();
+    assert!(
+        DataProtectionProvider::builder(no_client, KekEncryptor::new([19; 32]))
+            .build()
+            .is_err()
+    );
+
+    cleanup_tls(&url, &hash, certs());
+}

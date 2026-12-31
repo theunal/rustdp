@@ -51,8 +51,10 @@ provider.key_manager().revoke_all("key compromised")?;
   and Windows DPAPI-NG (`DpapiNgEncryptor`, `dpapi-ng` feature).
 - **Repositories:** `MemoryRepository`, `FileRepository` (on Windows, the directory,
   new record files, and pre-existing record files are protected with a current-user-only ACL),
-  `SqliteRepository`, `RedisRepository`, and `PostgresRepository` (TLS via `sslmode` in the
-  URL; use `PostgresRepository::with_tls_connector` for a custom CA or mTLS).
+  `SqliteRepository`, `RedisRepository` (`rediss://` uses the operating system trust store;
+  use `RedisRepository::with_tls_certificates` for a custom CA or mTLS), and
+  `PostgresRepository` (TLS via `sslmode` in the URL; use
+  `PostgresRepository::with_tls_connector` for a custom CA or mTLS).
   Heavy cloud SDKs can be implemented in separate crates as `KeyRepository` / `KeyEncryptor`.
 - **Web helpers:** `ProtectedCookie` and `ProtectedCookie::with_options`
   (`SameSite`, `Secure`, `HttpOnly`, `Path`, `Domain`, `Max-Age`); `Path` and
@@ -61,6 +63,40 @@ provider.key_manager().revoke_all("key compromised")?;
 
 Feature flags: `sqlite`, `redis`, `postgres`, `certificate`,
 `dpapi` (Windows only), `dpapi-ng` (Windows only).
+
+### Redis TLS
+
+With the `redis` feature, a `rediss://` URL uses TLS and verifies the server against the
+operating system trust store:
+
+```rust
+use rustdp::repository::RedisRepository;
+
+let repo = RedisRepository::new("rediss://redis.example:6379", "dp-keys")?;
+```
+
+For a private CA or mutual TLS, pass `RedisTlsCertificates` to
+`RedisRepository::with_tls_certificates`:
+
+```rust
+use rustdp::repository::{RedisClientTlsConfig, RedisRepository, RedisTlsCertificates};
+
+let repo = RedisRepository::with_tls_certificates(
+    "rediss://redis.example:6379",
+    "dp-keys",
+    RedisTlsCertificates {
+        root_cert: Some(std::fs::read("ca.pem")?),
+        client_tls: Some(RedisClientTlsConfig {
+            client_cert: std::fs::read("client.pem")?,
+            client_key: std::fs::read("client-key.pem")?,
+        }),
+    },
+)?;
+```
+
+Set `client_tls: None` for a private CA without client authentication. Supplying
+`root_cert` replaces the operating system trust store rather than adding to it; server
+certificate verification is always enabled.
 
 ## Escrow sinks
 
@@ -111,6 +147,8 @@ errors.
 ```
 cargo test --features sqlite,redis,certificate,postgres,dpapi,dpapi-ng
 # For Redis use DP_REDIS_URL; for PostgreSQL use DP_POSTGRES_URL
+# For Redis TLS/mTLS use DP_REDIS_TLS_URL, DP_REDIS_TLS_CA and
+# DP_REDIS_MTLS_URL, DP_REDIS_MTLS_CERT, DP_REDIS_MTLS_KEY
 # For the PostgreSQL TLS test use DP_POSTGRES_TLS_URL and DP_POSTGRES_TLS_CA
 cargo bench
 cargo audit

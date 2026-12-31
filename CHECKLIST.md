@@ -100,7 +100,7 @@ Durumlar: `[x]` tamam, `[~]` kısmi / bilinçli sınırlı, `[ ]` yok, `[–]` k
 - [x] `FileRepository` (atomik yazma, geçersiz isim reddi, geçici dosya temizliği)
 - [x] `FileRepository` Windows ACL sertleştirmesi (dizin, yeni ve mevcut kayıt dosyaları; protected DACL ve geçerli kullanıcı SID testi)
 - [x] `SqliteRepository` (`sqlite` özelliği)
-- [x] `RedisRepository` (`redis` özelliği, `DP_REDIS_URL` testleri)
+- [x] `RedisRepository` (`redis` özelliği, TLS/`rediss://`, özel CA/mTLS için `with_tls_certificates`, `DP_REDIS_URL` ve TLS testleri, Windows CI'da gerçek Redis sunucusu)
 - [x] `PostgresRepository` (`postgres` özelliği, `dp_keys` tablosu, CI servisi, `sslmode` TLS ve `with_tls_connector`)
 - [ ] Windows Registry deposu (`RegistryXmlRepository` karşılığı)
 - [ ] EF Core / SQL Server deposu
@@ -158,8 +158,8 @@ Durumlar: `[x]` tamam, `[~]` kısmi / bilinçli sınırlı, `[ ]` yok, `[–]` k
 - [x] Fail-closed kayıt doğrulama ve bilinmeyen algoritma davranışı
 - [x] Windows'ta DPAPI/DPAPI-NG ve dosya ACL testleri (CI'da `windows-latest` job'u)
 - [x] Fuzz hedefi (`fuzz/fuzz_targets/untrusted.rs`) ve derlenebilir `fuzz` manifest'i
-- [x] Kapsamlı birim/entegrasyon/dayanıklılık testleri (53 test, tüm özelliklerle)
-- [x] CI: yalnızca `v*` tag push'unda çalışır; fmt, clippy `-D warnings`, testler, MSRV, Windows testleri, Redis + PostgreSQL servisleri, TLS'li PostgreSQL job'u, tedarik zinciri job'u
+- [x] Kapsamlı birim/entegrasyon/dayanıklılık testleri (59 test, tüm özelliklerle)
+- [x] CI: yalnızca `v*` tag push'unda çalışır; fmt, clippy `-D warnings`, testler, MSRV, Windows testleri (gerçek Redis sunucusuyla), Redis + PostgreSQL servisleri, TLS'li Redis (özel CA + mTLS) ve PostgreSQL job'ları, tedarik zinciri job'u
 - [x] Tedarik zinciri otomasyonu: CI'da `cargo audit`, `cargo deny check` (`deny.toml`: advisory, lisans, ban, kaynak politikaları; Linux x64/arm64 + Windows hedefleri, tüm özellikler) ve `cargo machete`; `verify-release` bu job'a bağlı
 
 ## 10. Paketleme ve yayın
@@ -186,6 +186,8 @@ Durumlar: `[x]` tamam, `[~]` kısmi / bilinçli sınırlı, `[ ]` yok, `[–]` k
 - [x] PFX/PEM sertifika ve dosya yardımcıları testleri
 - [x] DPAPI-NG ve Windows ACL testleri (Windows)
 - [x] Redis ve PostgreSQL entegrasyon testleri (ortam değişkeni varsa; CI'da çalışır)
+- [x] Redis kapsam testleri: roundtrip/izolasyon/fail-closed, depo store/load/üzerine yazma/hata dönüşümü, iptal yayılımı ve kalıcılığı, rotasyon/refresh/`wait_for_change`, eşzamanlı örneklerle rotasyon
+- [x] Redis TLS bağlantı testleri: özel CA, sistem güven deposunun self-signed sertifikayı reddi, geçersiz PEM ve mTLS istemci sertifikası (CI'da kendinden imzalı sertifikalı Redis container'larıyla çalışır)
 - [x] PostgreSQL TLS bağlantı testi (CI'da kendinden imzalı sertifikalı PostgreSQL container'ıyla çalışır)
 - [x] Dayanıklılık: kesinti, stale cache, eşzamanlı rotasyon, bozuk kayıt, iptal yayılımı
 - [x] .NET GUID byte düzeni/formatlama testleri, yeni UUID v4 kimlikler ve eski Base64 key/revocation uyumluluğu

@@ -30,5 +30,7 @@ pub(crate) fn random<const N: usize>() -> [u8; N] {
 mod feature_tests;
 #[cfg(test)]
 mod hardening_tests;
+#[cfg(all(test, feature = "redis"))]
+mod redis_tests;
 #[cfg(test)]
 mod tests;

@@ -299,7 +299,12 @@ impl KeyRepository for PostgresRepository {
     }
 }
 
+/// TLS certificate types accepted by [`RedisRepository::with_tls_certificates`].
+#[cfg(feature = "redis")]
+pub use redis::{ClientTlsConfig as RedisClientTlsConfig, TlsCertificates as RedisTlsCertificates};
+
 /// All records live in one Redis hash. Enable Redis persistence, or keys (and data) can be lost.
+/// `rediss://` URLs use TLS with the operating system trust store and certificate verification.
 #[cfg(feature = "redis")]
 pub struct RedisRepository {
     client: redis::Client,
@@ -308,8 +313,25 @@ pub struct RedisRepository {
 
 #[cfg(feature = "redis")]
 impl RedisRepository {
+    /// Opens a Redis repository. Supports `redis://` and `rediss://` URLs; `rediss://`
+    /// verifies the server against the operating system trust store.
     pub fn new(url: &str, hash: impl Into<String>) -> Result<Self> {
-        let client = redis::Client::open(url).map_err(|e| Error::Storage(e.to_string()))?;
+        let client = redis::Client::open(url).map_err(db)?;
+        Ok(Self {
+            client,
+            hash: hash.into(),
+        })
+    }
+
+    /// Opens a Redis repository with caller-supplied TLS certificates, e.g. for a
+    /// private CA or client certificate/mTLS. The URL must use the `rediss://` scheme.
+    /// Supplying a root certificate replaces the operating system trust store.
+    pub fn with_tls_certificates(
+        url: &str,
+        hash: impl Into<String>,
+        certificates: RedisTlsCertificates,
+    ) -> Result<Self> {
+        let client = redis::Client::build_with_tls(url, certificates).map_err(db)?;
         Ok(Self {
             client,
             hash: hash.into(),
@@ -318,14 +340,9 @@ impl RedisRepository {
 
     fn connect(&self) -> Result<redis::Connection> {
         let t = std::time::Duration::from_secs(5);
-        let c = self
-            .client
-            .get_connection_with_timeout(t)
-            .map_err(|e| Error::Storage(e.to_string()))?;
-        c.set_read_timeout(Some(t))
-            .map_err(|e| Error::Storage(e.to_string()))?;
-        c.set_write_timeout(Some(t))
-            .map_err(|e| Error::Storage(e.to_string()))?;
+        let c = self.client.get_connection_with_timeout(t).map_err(db)?;
+        c.set_read_timeout(Some(t)).map_err(db)?;
+        c.set_write_timeout(Some(t)).map_err(db)?;
         Ok(c)
     }
 }
@@ -336,7 +353,7 @@ impl KeyRepository for RedisRepository {
         redis::cmd("HVALS")
             .arg(&self.hash)
             .query(&mut self.connect()?)
-            .map_err(|e| Error::Storage(e.to_string()))
+            .map_err(db)
     }
     fn store(&self, name: &str, record: &str) -> Result<()> {
         redis::cmd("HSET")
@@ -344,6 +361,6 @@ impl KeyRepository for RedisRepository {
             .arg(name)
             .arg(record)
             .query(&mut self.connect()?)
-            .map_err(|e| Error::Storage(e.to_string()))
+            .map_err(db)
     }
 }
