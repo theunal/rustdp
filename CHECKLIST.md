@@ -169,6 +169,7 @@ Durumlar: `[x]` tamam, `[~]` kısmi / bilinçli sınırlı, `[ ]` yok, `[–]` k
 - [x] `verify-release` job'u: tag sürümü ile `Cargo.toml` sürümünün eşleşmesi ve `cargo package --locked` doğrulaması
 - [x] `publish` job'u: `CARGO_REGISTRY_TOKEN` ile crates.io yayını
 - [x] `v0.2.0` yayınlandı (tag push → testler → verify-release → publish başarılı)
+- [x] `v0.3.0` yayınlandı (GUID key id, dış `KeyResolver`, dosya/DB escrow sink'leri, tedarik zinciri kontrolleri)
 - [x] Tag dışındaki push/pull request/manual tetiklemeler devre dışı; workflow yalnızca tag push'uyla çalışır
 
 ## 11. Test ve doğrulama özeti
@@ -193,7 +194,7 @@ Durumlar: `[x]` tamam, `[~]` kısmi / bilinçli sınırlı, `[ ]` yok, `[–]` k
 
 ## Özet
 
-**Tamamlanan çekirdek parite:** veri koruyucu API'leri, amaç izolasyonu, süreli koruma, genişletilmiş algoritma seti, custom algoritma, anahtar yaşam döngüsü, otomatik rotasyon, revizyon/uyandırma, escrow (dosya/SQLite/PostgreSQL sink'leri), dış `KeyResolver`, iptal tarihleri, dosya/SQLite/Redis/PostgreSQL depoları, KEK/sertifika/DPAPI/DPAPI-NG encryptor'ları, temel cookie seçenekleri ve antiforgery. Paketleme, lisans metadatası, tag bazlı CI ve crates.io yayın akışı tamamlandı; `v0.2.0` yayınlandı.
+**Tamamlanan çekirdek parite:** veri koruyucu API'leri, amaç izolasyonu, süreli koruma, genişletilmiş algoritma seti, custom algoritma, anahtar yaşam döngüsü, otomatik rotasyon, revizyon/uyandırma, escrow (dosya/SQLite/PostgreSQL sink'leri), dış `KeyResolver`, iptal tarihleri, dosya/SQLite/Redis/PostgreSQL depoları, KEK/sertifika/DPAPI/DPAPI-NG encryptor'ları, temel cookie seçenekleri ve antiforgery. Paketleme, lisans metadatası, tag bazlı CI ve crates.io yayın akışı tamamlandı; `v0.3.0` yayınlandı.
 
 **Bilinçli olarak eksik bırakılanlar:** .NET wire/XML format uyumu, bulut SDK'ları, tam ASP.NET Core web/middleware paritesi, DI/IOptions entegrasyonu.
 
