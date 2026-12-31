@@ -452,6 +452,17 @@ fn sqlite_escrow_sink_stores_raw_keys_and_rejects_duplicates() {
     std::fs::remove_dir_all(d).unwrap();
 }
 
+#[cfg(feature = "postgres")]
+static POSTGRES_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+#[cfg(feature = "postgres")]
+fn reset_postgres(url: &str) {
+    let mut client = postgres::Client::connect(url, postgres::NoTls).unwrap();
+    client
+        .batch_execute("DROP TABLE IF EXISTS dp_keys; DROP TABLE IF EXISTS dp_escrow")
+        .unwrap();
+}
+
 /// Needs a server: DP_POSTGRES_URL=postgres://postgres:postgres@127.0.0.1:5432/postgres
 #[cfg(feature = "postgres")]
 #[test]
@@ -459,6 +470,10 @@ fn postgres_escrow() {
     let Ok(url) = std::env::var("DP_POSTGRES_URL") else {
         return;
     };
+    let _guard = POSTGRES_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    reset_postgres(&url);
     let sink = Arc::new(crate::escrow::PostgresEscrowSink::new(&url).unwrap());
     let provider = DataProtectionProvider::builder(
         PostgresRepository::new(&url).unwrap(),
@@ -507,6 +522,10 @@ fn postgres_escrow() {
         secret: &secret,
     };
     assert!(matches!(sink.store(&duplicate), Err(Error::Storage(_))));
+    drop(client);
+    drop(provider);
+    drop(sink);
+    reset_postgres(&url);
 }
 
 /// Needs TLS-enabled server and CA: DP_POSTGRES_TLS_URL, DP_POSTGRES_TLS_CA
@@ -1175,6 +1194,10 @@ fn postgres() {
     let Ok(url) = std::env::var("DP_POSTGRES_URL") else {
         return;
     };
+    let _guard = POSTGRES_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    reset_postgres(&url);
     let make = || {
         DataProtectionProvider::builder(
             PostgresRepository::new(&url).unwrap(),
@@ -1187,6 +1210,7 @@ fn postgres() {
     };
     let token = make().protect(b"v").unwrap();
     assert_eq!(make().unprotect(&token).unwrap(), b"v");
+    reset_postgres(&url);
 }
 
 /// Needs a TLS-enabled server and its CA certificate:
