@@ -10,6 +10,7 @@ use std::{
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use serde::Serialize;
+use zeroize::Zeroizing;
 
 use crate::{
     Error, Result,
@@ -72,13 +73,13 @@ impl EscrowMeta {
 }
 
 #[derive(Serialize)]
-struct EscrowRecord {
+struct EscrowRecord<'a> {
     id: String,
     created: u64,
     activates: u64,
     expires: u64,
     algorithm: Algorithm,
-    secret: String,
+    secret: &'a str,
 }
 
 /// Writes one JSON file per key into a restricted directory.
@@ -119,14 +120,15 @@ impl FileEscrowSink {
 impl KeyEscrowSink for FileEscrowSink {
     fn store(&self, key: &EscrowedKey<'_>) -> Result<()> {
         let meta = EscrowMeta::from_key(key)?;
-        let record = serde_json::to_string(&EscrowRecord {
+        let secret = Zeroizing::new(B64.encode(key.secret));
+        let record = Zeroizing::new(serde_json::to_string(&EscrowRecord {
             id: meta.id.clone(),
             created: meta.created,
             activates: meta.activates,
             expires: meta.expires,
             algorithm: key.algorithm.clone(),
-            secret: B64.encode(key.secret),
-        })?;
+            secret: &secret,
+        })?);
         let _guard = self.lock.lock().unwrap();
         let path = self.dir.join(format!("escrow-{}.json", meta.id));
         if path.exists() {
@@ -257,7 +259,7 @@ impl KeyEscrowSink for PostgresEscrowSink {
         let activates = secs_i64(key.activates)?;
         let expires = secs_i64(key.expires)?;
         let algorithm = serde_json::to_string(key.algorithm)?;
-        let secret = key.secret.to_vec();
+        let secret = Zeroizing::new(key.secret.to_vec());
         self.0
             .lock()
             .unwrap()
@@ -265,7 +267,7 @@ impl KeyEscrowSink for PostgresEscrowSink {
                 "INSERT INTO dp_escrow (id, created, activates, expires, algorithm, secret)
                  VALUES ($1, $2, $3, $4, $5, $6)",
                 &[
-                    &meta.id, &created, &activates, &expires, &algorithm, &secret,
+                    &meta.id, &created, &activates, &expires, &algorithm, &*secret,
                 ],
             )
             .map_err(db)?;

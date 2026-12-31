@@ -11,7 +11,9 @@ pub trait KeyRepository: Send + Sync {
     fn store(&self, name: &str, record: &str) -> Result<()>;
     /// Runs `f` while holding a storage-wide rotation lock when supported, so
     /// concurrent instances do not create duplicate successor keys. The default
-    /// implementation just runs `f`.
+    /// implementation just runs `f`; SQLite and PostgreSQL repositories currently
+    /// use that default, so run a single writer (or keep key rotations sequenced)
+    /// when several processes share them.
     fn with_rotation_lock(&self, f: &mut dyn FnMut() -> Result<()>) -> Result<()> {
         f()
     }
@@ -42,6 +44,7 @@ pub(crate) fn current_user_sid() -> Result<String> {
         System::Threading::{GetCurrentProcess, OpenProcessToken},
     };
     // SAFETY: handles and buffers are freed on every path; lengths are checked.
+    // The buffer is allocated as `usize` words so it is aligned for `TOKEN_USER`.
     unsafe {
         let mut token: HANDLE = std::ptr::null_mut();
         if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
@@ -49,7 +52,8 @@ pub(crate) fn current_user_sid() -> Result<String> {
         }
         let mut len = 0u32;
         let _ = GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut len);
-        let mut buf = vec![0u8; len as usize];
+        let words = (len as usize).div_ceil(std::mem::size_of::<usize>()).max(1);
+        let mut buf = vec![0usize; words];
         let ok = GetTokenInformation(token, TokenUser, buf.as_mut_ptr().cast(), len, &mut len);
         CloseHandle(token);
         if ok == 0 {
@@ -140,6 +144,11 @@ impl FileRepository {
     pub fn new(dir: impl Into<PathBuf>) -> Result<Self> {
         let dir = dir.into();
         fs::create_dir_all(&dir)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+        }
         #[cfg(windows)]
         {
             restrict(&dir, true)?;
@@ -189,12 +198,68 @@ impl KeyRepository for FileRepository {
             let _ = fs::remove_file(&tmp);
             return Err(e);
         }
-        file.write_all(record.as_bytes())?;
-        file.sync_all()?;
-        fs::rename(tmp, self.0.join(format!("{name}.json")))?;
+        let written = (|| -> Result<()> {
+            file.write_all(record.as_bytes())?;
+            file.sync_all()?;
+            Ok(())
+        })();
+        drop(file);
+        if let Err(e) = written {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
+        if let Err(e) = fs::rename(&tmp, self.0.join(format!("{name}.json"))) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e.into());
+        }
         #[cfg(unix)]
         fs::File::open(&self.0)?.sync_all()?;
         Ok(())
+    }
+
+    fn with_rotation_lock(&self, f: &mut dyn FnMut() -> Result<()>) -> Result<()> {
+        use std::time::{Duration, Instant};
+
+        struct RemoveOnDrop<'a>(&'a std::path::Path);
+        impl Drop for RemoveOnDrop<'_> {
+            fn drop(&mut self) {
+                let _ = fs::remove_file(self.0);
+            }
+        }
+
+        let path = self.0.join(".rotation-lock");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let mut opts = fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+            match opts.open(&path) {
+                Ok(file) => {
+                    drop(file);
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let stale = fs::metadata(&path)
+                        .and_then(|m| m.modified())
+                        .ok()
+                        .and_then(|t| t.elapsed().ok())
+                        .is_some_and(|age| age > Duration::from_secs(60));
+                    if stale {
+                        let _ = fs::remove_file(&path);
+                        continue;
+                    }
+                    if Instant::now() >= deadline {
+                        // Another process is rotating; it will publish the successor.
+                        return Ok(());
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        let _guard = RemoveOnDrop(&path);
+        f()
     }
 }
 

@@ -1,6 +1,6 @@
 [package]
 name = "rustdp"
-version = "0.4.4"
+version = "0.4.5"
 edition = "2024"
 rust-version = "1.100.1"
 description = "Framework-independent ASP.NET Core Data Protection-style encryption with managed key rings, rotation, revocation, escrow and time-limited tokens"
@@ -10,6 +10,8 @@ readme = "README.md"
 license = "MIT OR Apache-2.0"
 keywords = ["encryption", "data-protection", "security"]
 categories = ["cryptography", "authentication"]
+# Test-only private key fixtures; keep them out of the published crate.
+exclude = ["tests/test-key.pem", "tests/test-cert.pfx"]
 
 [features]
 default = []

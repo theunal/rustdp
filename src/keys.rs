@@ -462,7 +462,7 @@ impl Ring {
         {
             return Err(Error::Tampered);
         }
-        Ok(serde_json::from_str(&signed.body)?)
+        serde_json::from_str(&signed.body).map_err(|_| Error::Tampered)
     }
 
     fn write_record(&self, name: &str, record: &Record) -> Result<()> {

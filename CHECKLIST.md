@@ -62,11 +62,11 @@ Durumlar: `[x]` tamam, `[~]` kısmi / bilinçli sınırlı, `[ ]` yok, `[–]` k
 - [x] `KeyManager::refresh()`
 - [x] `KeyManager::revision()` (yerel monoton sürüm)
 - [x] `KeyManager::wait_for_change(since, timeout)` (Condvar ile uyandırma)
-- [x] Birden çok örnek arasında oluşturma/rotasyon yarışına karşı yazıcı kilidi
+- [x] Birden çok örnek arasında oluşturma/rotasyon yarışına karşı yazıcı kilidi (süreç içi kilit tüm depolarda; depolama geneli rotasyon kilidi `FileRepository` ve `RedisRepository`'de; SQLite/PostgreSQL varsayılan kilitsiz — tek yazıcı/ sıralı rotasyon dokümante edildi)
 - [x] Depo kesintisinde `max_stale` süresine kadar cache servisi
 - [x] Başarısız depo erişiminde `retry_interval` geri çekilmesi
 - [x] Bilinmeyen key id için `miss_refresh_interval` ile sınırlı yeniden yükleme
-- [x] Bozuk/imzasız kayıtta fail-closed davranış
+- [x] Bozuk/imzasız kayıtta fail-closed davranış (geçerli imzalı ama bozuk JSON gövde de `Error::Tampered` döner; test edildi)
 - [x] Yeniden yüklemede tek uçuş (single-flight) ve eski yüklemenin yenisini ezmemesi
 - [x] `reload` sırasında gerçek değişiklikte revision artışı
 - [x] `.NET Guid` uyumlu key id: 16 byte, `Guid.ToByteArray()` mixed-endian düzeni; `to_guid_string` / `format_key_id` ve `parse_key_id` (`D`/`N`/`B`/`P`)
@@ -86,6 +86,7 @@ Durumlar: `[x]` tamam, `[~]` kısmi / bilinçli sınırlı, `[ ]` yok, `[–]` k
 - [x] Windows DPAPI-NG → `DpapiNgEncryptor` (`LOCAL=user`, `LOCAL=machine`, SID vb.)
 - [x] DPAPI-NG'de AAD'nin blob içine uzunluk önekli eklenmesi ve açarken doğrulanması
 - [x] Eski encryptor ile okuma / yeni encryptor ile yazma → `.add_decryptor(...)`
+- [x] Çok örnekli rolling KEK/sertifika rotasyonu: tüm örnekler geçiş boyunca her iki anahtarı da taşımalı (biri primary, diğeri `add_decryptor`) veya ortak açık `integrity_key` kullanmalı; README ve test ile doğrulandı (tek anahtarlı eski örnek yeni kayıtlarda fail-closed kalır)
 - [x] `integrity_key` ile kayıt bütünlüğü imzası; ilk anahtar imzalar, diğerleri doğrular
 - [x] Kayıt HMAC-SHA256 ile imzalanır, encryptor kind kayda yazılır
 - [x] DPAPI/DPAPI-NG için `integrity_key` zorunluluğu
@@ -97,7 +98,7 @@ Durumlar: `[x]` tamam, `[~]` kısmi / bilinçli sınırlı, `[ ]` yok, `[–]` k
 
 - [x] `KeyRepository` trait'i (`load`, `store`)
 - [x] `MemoryRepository`
-- [x] `FileRepository` (atomik yazma, geçersiz isim reddi, geçici dosya temizliği)
+- [x] `FileRepository` (atomik yazma, geçersiz isim reddi, hata yolunda geçici dosya temizliği, Unix'te `0700` dizin / `0600` kayıt izni, depolama geneli `.rotation-lock` rotasyon kilidi)
 - [x] `FileRepository` Windows ACL sertleştirmesi (dizin, yeni ve mevcut kayıt dosyaları; protected DACL ve geçerli kullanıcı SID testi)
 - [x] `SqliteRepository` (`sqlite` özelliği)
 - [x] `RedisRepository` (`redis` özelliği, TLS/`rediss://`, özel CA/mTLS için `with_tls_certificates`, `DP_REDIS_URL` ve TLS testleri, Windows CI'da gerçek Redis sunucusu)
@@ -115,7 +116,7 @@ Durumlar: `[x]` tamam, `[~]` kısmi / bilinçli sınırlı, `[ ]` yok, `[–]` k
 - [x] Escrow'un anahtar kalıcı yazılmadan **önce** çağrılması
 - [x] Sink hatasında anahtar oluşturmanın iptali (fail-closed)
 - [x] `Arc<T>` sink desteği
-- [x] Hazır dosya/DB escrow sink'leri: `FileEscrowSink`, `SqliteEscrowSink` (`sqlite`), `PostgresEscrowSink` (`postgres`, TLS/`with_tls_connector`); atomik dosya yazımı, kısıtlı izinler/ACL, duplicate reddi
+- [x] Hazır dosya/DB escrow sink'leri: `FileEscrowSink`, `SqliteEscrowSink` (`sqlite`), `PostgresEscrowSink` (`postgres`, TLS/`with_tls_connector`); atomik dosya yazımı, kısıtlı izinler/ACL, duplicate reddi, geçici base64/JSON/DB kopyalarında `Zeroizing`
 - [~] KMS escrow sink'leri ağır bulut SDK'ları için ayrı companion crate politikasına bırakıldı; core crate'e dahil edilmedi
 
 ## 7. Revocation / iptal
@@ -156,16 +157,17 @@ Durumlar: `[x]` tamam, `[~]` kısmi / bilinçli sınırlı, `[ ]` yok, `[–]` k
 - [x] Hassas anahtarlarda `Zeroizing`
 - [x] Rastgelelik için OS RNG (`getrandom`)
 - [x] Fail-closed kayıt doğrulama ve bilinmeyen algoritma davranışı
-- [x] Windows'ta DPAPI/DPAPI-NG ve dosya ACL testleri (CI'da `windows-latest` job'u)
+- [x] Windows'ta DPAPI/DPAPI-NG ve dosya ACL testleri (CI'da `windows-latest` job'u); `current_user_sid` token tamponu `TOKEN_USER` hizasına uygun `usize` kelimeleriyle ayrılır
 - [x] Fuzz hedefi (`fuzz/fuzz_targets/untrusted.rs`), derlenebilir `fuzz` manifest'i ve CI'da nightly + `cargo-fuzz` ile 30 saniyelik fuzz smoke job'u
-- [x] Kapsamlı birim/entegrasyon/dayanıklılık testleri (68 test, tüm özelliklerle)
-- [x] CI: yalnızca `v*` tag push'unda çalışır; fmt, clippy `-D warnings`, testler (tüm, varsayılan ve tek/çoklu özellik kombinasyonları), benchmark smoke (`cargo bench -- --test`), MSRV, Windows testleri (gerçek Redis sunucusuyla), Redis + PostgreSQL servisleri, TLS'li Redis (özel CA + mTLS) ve PostgreSQL job'ları, fuzz smoke, tedarik zinciri job'u; sunucu testleri CI'da eksik ortam değişkeninde sessizce atlanmaz
+- [x] Kapsamlı birim/entegrasyon/dayanıklılık testleri (75 test, tüm özelliklerle; 48 test varsayılan özelliklerle)
+- [x] CI: pull request ve `main` push'larında test/kalite job'ları, `v*` tag push'unda ek olarak verify-release ve publish çalışır; fmt, clippy `-D warnings`, testler (tüm, varsayılan ve tek/çoklu özellik kombinasyonları), benchmark smoke (`cargo bench -- --test`), MSRV, Windows testleri (gerçek Redis sunucusuyla), Redis + PostgreSQL servisleri, TLS'li Redis (özel CA + mTLS) ve PostgreSQL job'ları, fuzz smoke, tedarik zinciri job'u; sunucu testleri CI'da eksik ortam değişkeninde sessizce atlanmaz
 - [x] Tedarik zinciri otomasyonu: CI'da `cargo audit`, `cargo deny check` (`deny.toml`: advisory, lisans, ban, kaynak politikaları; Linux x64/arm64 + Windows hedefleri, tüm özellikler) ve `cargo machete`; `verify-release` bu job'a bağlı
 
 ## 10. Paketleme ve yayın
 
 - [x] Crate metadatası: `description`, `repository`, `documentation`, `readme`, `license`, `keywords`, `categories`
 - [x] `LICENSE-MIT` ve `LICENSE-APACHE` dosyaları (`MIT OR Apache-2.0`)
+- [x] Test özel anahtarı fixture'ları (`tests/test-key.pem`, `tests/test-cert.pfx`) paketlenen crate'ten `exclude` ile çıkarıldı (`cargo package --list` yalnızca herkese açık `tests/test-cert.pem` içerir)
 - [x] `verify-release` job'u: tag sürümü ile `Cargo.toml` sürümünün eşleşmesi ve `cargo package --locked` doğrulaması
 - [x] `publish` job'u: `CARGO_REGISTRY_TOKEN` ile crates.io yayını
 - [x] `v0.2.0` yayınlandı (tag push → testler → verify-release → publish başarılı)
@@ -173,7 +175,9 @@ Durumlar: `[x]` tamam, `[~]` kısmi / bilinçli sınırlı, `[ ]` yok, `[–]` k
 - [x] `v0.4.0` yayınlandı (Redis TLS/özel CA/mTLS, Windows Redis CI, Redis TLS job'u ve genişletilmiş Redis test kapsamı)
 - [x] `v0.4.1` tag'i oluşturuldu (Redis `#insecure` reddi, kapsamlı test/CI genişletmesi, özellik matrisi, benchmark/fuzz smoke ve Redis test temizliği); fuzz CI adımındaki hedef hatası nedeniyle yayınlanmadı
 - [x] `v0.4.2` hazırlandı (fuzz CI adımı `x86_64-unknown-linux-gnu` hedefiyle sabitlendi)
-- [x] CI yalnızca `v*` tag push'unda tetiklenir; `verify-release` ve `publish` job'ları da tag push'una bağlıdır
+- [x] `v0.4.4` yayınlandı; sürümü `0.4.2` kalan hatalı `v0.4.3` tag'i kaldırıldı
+- [x] `v0.4.5` hazırlandı (çok örnekli rolling rotasyon dokümantasyonu ve testi, PR/main CI tetikleyicileri, `FileRepository` hata sonrası `.tmp` temizliği / Unix `0700` / dosya rotasyon kilidi, escrow `Zeroizing`, bozuk gövdeli imzalı kayıtta `Error::Tampered`, Windows `TOKEN_USER` hizalaması, paketten test özel anahtarı çıkarılması)
+- [x] CI pull request ve `main` push'larında testleri çalıştırır; `verify-release` ve `publish` yalnızca `v*` tag push'una bağlıdır
 
 ## 11. Test ve doğrulama özeti
 
@@ -188,11 +192,11 @@ Durumlar: `[x]` tamam, `[~]` kısmi / bilinçli sınırlı, `[ ]` yok, `[–]` k
 - [x] Cookie seçenekleri, injection doğrulaması, parçalı cookie testleri; bozuk/tamper edilmiş/süresi dolmuş cookie ve antiforgery token hata testleri, yanlış purpose/alt alan ve yanlış anahtar halkası reddi
 - [x] PFX/PEM sertifika ve dosya yardımcıları testleri
 - [x] DPAPI-NG ve Windows ACL testleri (Windows)
-- [x] Redis ve PostgreSQL entegrasyon testleri (ortam değişkeni varsa; CI'da çalışır)
+- [x] Redis ve PostgreSQL entegrasyon testleri (yerelde ortam değişkeni yoksa erken dönüp başarılı görünür; CI `DP_TEST_REQUIRE_*` ile eksik değişkeni hata yapar ve gerçek Redis/PostgreSQL servisleriyle çalıştırır)
 - [x] Redis kapsam testleri: roundtrip/izolasyon/fail-closed, depo store/load/üzerine yazma/hata dönüşümü, iptal yayılımı ve kalıcılığı, rotasyon/refresh/`wait_for_change`, eşzamanlı örneklerle rotasyon; test hash'leri panic dahil RAII (`Drop`) temizliğiyle silinir ve temizlik hatası sessizce yutulmaz
 - [x] Redis TLS bağlantı testleri: özel CA, sistem güven deposunun self-signed sertifikayı reddi, geçersiz PEM, `#insecure` reddi, `redis://` şemasının TLS sertifikalarıyla reddi ve mTLS istemci sertifikası (CI'da kendinden imzalı sertifikalı Redis container'larıyla çalışır)
 - [x] PostgreSQL TLS bağlantı testi ve negatif TLS testleri: özel CA ile bağlantı, sistem güven deposu/CA'sız bağlantının self-signed sunucuyu reddi, geçersiz URL yapılandırması (CI'da kendinden imzalı sertifikalı PostgreSQL container'ıyla çalışır)
-- [x] Depolama hata yolları: `FileRepository` eksik dizin/okunamayan kayıt/rename IO hataları, `SqliteRepository` ve `SqliteEscrowSink` geçersiz yol/bozuk DB/kilitli DB hataları; Windows'ta escrow dizini ve dosyalarının ACL sertleştirmesi
+- [x] Depolama hata yolları: `FileRepository` eksik dizin/okunamayan kayıt/rename IO hataları ve hata sonrası `.tmp` temizliği, dosya rotasyon kilidinin bırakılması, Unix dizin izni `0700`; `SqliteRepository` ve `SqliteEscrowSink` geçersiz yol/bozuk DB/kilitli DB hataları; Windows'ta escrow dizini ve dosyalarının ACL sertleştirmesi
 - [x] Özellik matrisi: `--no-default-features`, tek özellikler (`sqlite`, `redis`, `certificate`, `postgres`, `dpapi`+`dpapi-ng`) ve kombinasyonlar (`sqlite`+`redis`, `postgres`+`certificate`) CI'da test/derleme ile doğrulanır; varsayılan özellik testi ayrı adımda çalışır
 - [x] Benchmark smoke: `benches/protect.rs` CI'da `cargo bench --bench protect -- --test` ile derlenip bir kez çalıştırılır
 - [x] Fuzz smoke: `untrusted` hedefi CI'da nightly toolchain ve `cargo-fuzz` ile 30 saniye çalıştırılır
@@ -203,7 +207,7 @@ Durumlar: `[x]` tamam, `[~]` kısmi / bilinçli sınırlı, `[ ]` yok, `[–]` k
 
 ## Özet
 
-**Tamamlanan çekirdek parite:** veri koruyucu API'leri, amaç izolasyonu, süreli koruma, genişletilmiş algoritma seti, custom algoritma, anahtar yaşam döngüsü, otomatik rotasyon, revizyon/uyandırma, escrow (dosya/SQLite/PostgreSQL sink'leri), dış `KeyResolver`, iptal tarihleri, dosya/SQLite/Redis/PostgreSQL depoları, KEK/sertifika/DPAPI/DPAPI-NG encryptor'ları, temel cookie seçenekleri ve antiforgery. Paketleme, lisans metadatası, tag bazlı CI, özellik matrisi, benchmark/fuzz smoke ve crates.io yayın akışı tamamlandı; `v0.4.0` yayınlandı, `v0.4.2` tag'i oluşturuldu.
+**Tamamlanan çekirdek parite:** veri koruyucu API'leri, amaç izolasyonu, süreli koruma, genişletilmiş algoritma seti, custom algoritma, anahtar yaşam döngüsü, otomatik rotasyon, revizyon/uyandırma, escrow (dosya/SQLite/PostgreSQL sink'leri), dış `KeyResolver`, iptal tarihleri, dosya/SQLite/Redis/PostgreSQL depoları, KEK/sertifika/DPAPI/DPAPI-NG encryptor'ları, temel cookie seçenekleri ve antiforgery. Paketleme, lisans metadatası, PR/main ve tag CI'ı, özellik matrisi, benchmark/fuzz smoke ve crates.io yayın akışı tamamlandı; `v0.4.4` yayınlandı, `v0.4.5` tag'lendi.
 
 **Bilinçli olarak eksik bırakılanlar:** .NET wire/XML format uyumu, bulut SDK'ları, tam ASP.NET Core web/middleware paritesi, DI/IOptions entegrasyonu.
 

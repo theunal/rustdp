@@ -334,6 +334,30 @@ fn integrity_key_rotation_signs_with_first_and_verifies_with_all() {
 }
 
 #[test]
+fn signed_record_with_malformed_body_is_tampered() {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
+    use hmac::{Hmac, KeyInit, Mac};
+    use sha2::Sha256;
+
+    let body = "{not valid json";
+    let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(&[3; 32]).unwrap();
+    mac.update(body.as_bytes());
+    let tag = B64.encode(mac.finalize().into_bytes());
+    let repo = MemoryRepository::default();
+    repo.store(
+        "bad",
+        &serde_json::json!({"body": body, "mac": tag}).to_string(),
+    )
+    .unwrap();
+    let err = DataProtectionProvider::builder(repo, NoIntegrity)
+        .integrity_key([3; 32])
+        .build()
+        .err()
+        .unwrap();
+    assert!(matches!(err, Error::Tampered));
+}
+
+#[test]
 fn revoke_key_success_and_persists_across_restart() {
     let d = dir();
     let p = builder(&d, 9).build().unwrap();
@@ -473,6 +497,52 @@ fn add_decryptor_rotates_new_keys() {
         DataProtectionProvider::builder(repo.clone(), KekEncryptor::new([8; 32]))
             .build()
             .is_err()
+    );
+}
+
+#[test]
+fn rolling_kek_rotation_works_when_every_instance_holds_both_keys() {
+    let repo = Arc::new(MemoryRepository::default());
+    let old = DataProtectionProvider::builder(repo.clone(), KekEncryptor::new([7; 32]))
+        .build()
+        .unwrap();
+    let old_token = old.create_protector("p").protect(b"old").unwrap();
+
+    // During the overlap every instance must hold both KEKs: one as primary and
+    // the other as a decryptor, so it can verify both record signatures.
+    let new = DataProtectionProvider::builder(repo.clone(), KekEncryptor::new([8; 32]))
+        .add_decryptor(KekEncryptor::new([7; 32]))
+        .build()
+        .unwrap();
+    let old_dual = DataProtectionProvider::builder(repo.clone(), KekEncryptor::new([7; 32]))
+        .add_decryptor(KekEncryptor::new([8; 32]))
+        .build()
+        .unwrap();
+
+    let now = SystemTime::now();
+    new.key_manager().create_key(now, now + DAY * 30).unwrap();
+    let new_token = new.create_protector("p").protect(b"new").unwrap();
+    assert_eq!(
+        old_dual
+            .create_protector("p")
+            .unprotect(&new_token)
+            .unwrap(),
+        b"new"
+    );
+    assert_eq!(
+        old_dual
+            .create_protector("p")
+            .unprotect(&old_token)
+            .unwrap(),
+        b"old"
+    );
+
+    // The still-old primary signs with the old KEK; the new instance verifies it
+    // through its old decryptor.
+    let old_again = old_dual.create_protector("p").protect(b"old2").unwrap();
+    assert_eq!(
+        new.create_protector("p").unprotect(&old_again).unwrap(),
+        b"old2"
     );
 }
 
@@ -765,10 +835,42 @@ fn file_repository_rejects_invalid_names_and_ignores_non_json() {
     assert!(matches!(repo.load(), Err(Error::Io(_))));
     std::fs::remove_dir(d.join("bad.json")).unwrap();
 
-    // Rename failure (target is a directory) is reported as an IO error.
+    // Rename failure (target is a directory) is reported as an IO error and
+    // leaves no temporary record behind.
     std::fs::create_dir(d.join("taken.json")).unwrap();
     assert!(matches!(repo.store("taken", "{}"), Err(Error::Io(_))));
+    assert!(
+        !std::fs::read_dir(&d).unwrap().any(|e| e
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .ends_with(".tmp")),
+        "failed store must clean up its temp file"
+    );
     std::fs::remove_dir(d.join("taken.json")).unwrap();
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&d).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+    }
+
+    // Rotation lock is released even when the callback fails.
+    let result = repo.with_rotation_lock(&mut || Err(Error::Storage("boom".into())));
+    assert!(result.is_err());
+    assert!(!d.join(".rotation-lock").exists());
+    let ok = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = ok.clone();
+    repo.with_rotation_lock(&mut || {
+        flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(d.join(".rotation-lock").exists());
+        Ok(())
+    })
+    .unwrap();
+    assert!(ok.load(std::sync::atomic::Ordering::SeqCst));
 
     std::fs::remove_dir_all(&d).unwrap();
     assert!(matches!(repo.load(), Err(Error::Io(_))));

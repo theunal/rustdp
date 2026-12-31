@@ -50,12 +50,17 @@ provider.key_manager().revoke_all("key compromised")?;
   (PEM and `.from_pkcs12` / `.from_pkcs12_file`), Windows DPAPI (`DpapiEncryptor`),
   and Windows DPAPI-NG (`DpapiNgEncryptor`, `dpapi-ng` feature).
 - **Repositories:** `MemoryRepository`, `FileRepository` (on Windows, the directory,
-  new record files, and pre-existing record files are protected with a current-user-only ACL),
-  `SqliteRepository`, `RedisRepository` (`rediss://` uses the operating system trust store;
+  new record files, and pre-existing record files are protected with a current-user-only ACL;
+  on Unix the directory is `0700` and records are `0600`), `SqliteRepository`,
+  `RedisRepository` (`rediss://` uses the operating system trust store;
   use `RedisRepository::with_tls_certificates` for a custom CA or mTLS), and
   `PostgresRepository` (TLS via `sslmode` in the URL; use
   `PostgresRepository::with_tls_connector` for a custom CA or mTLS).
-  Heavy cloud SDKs can be implemented in separate crates as `KeyRepository` / `KeyEncryptor`.
+  `FileRepository` and `RedisRepository` hold a storage-wide rotation lock so concurrent
+  processes do not create duplicate successor keys; `SqliteRepository` and
+  `PostgresRepository` use the default no-op lock, so sequence rotations or use a single
+  writer with them. Heavy cloud SDKs can be implemented in separate crates as
+  `KeyRepository` / `KeyEncryptor`.
 - **Web helpers:** `ProtectedCookie` and `ProtectedCookie::with_options`
   (`SameSite`, `Secure`, `HttpOnly`, `Path`, `Domain`, `Max-Age`); `Path` and
   `Domain` are validated against header injection. Default attributes are unchanged.
@@ -125,10 +130,10 @@ let postgres = rustdp::escrow::PostgresEscrowSink::new(&database_url)?;
 
 Escrow files and rows contain **raw master keys**. Store them in an access-controlled,
 backed-up location separate from the key repository, and protect them at rest with
-appropriate OS/DB/KMS controls. The file sink creates `escrow-<key-guid>.json` records
-atomically, restricts permissions to the current user/owner, and rejects duplicate key
-ids; SQLite and PostgreSQL sinks reject duplicate rows and fail key creation on write
-errors.
+appropriate OS/DB/KMS controls. Temporary secret buffers in the built-in sinks are
+zeroized on drop. The file sink creates `escrow-<key-guid>.json` records atomically,
+restricts permissions to the current user/owner, and rejects duplicate key ids; SQLite
+and PostgreSQL sinks reject duplicate rows and fail key creation on write errors.
 
 ## Things to know
 - Key records from versions before 0.1 and 0.2 cannot be read (records are HMAC-signed).
@@ -139,18 +144,28 @@ errors.
   they require `refresh()`.
 - A single corrupt or unsigned record halts all operations (intentional, fail closed).
 - When rotating a KEK or certificate, keep the old one with `add_decryptor` while
-  records written with it still exist. DPAPI and DPAPI-NG require an `integrity_key`.
+  records written with it still exist. With several live instances, every instance must
+  hold both keys during the overlap (the old key as primary and the new key as
+  `add_decryptor`, or vice versa); records are signed with the primary key, so an
+  instance that only knows one key rejects records written with the other (`Error::Tampered`
+  or `Error::Encryptor`). Alternatively, configure a shared explicit `integrity_key` on
+  every instance. Finish updating all instances before removing the old decryptor.
+  DPAPI and DPAPI-NG require an `integrity_key`.
 - The signature cannot detect a deleted revocation record. A running instance remembers
   the revocation, but a newly started instance cannot.
 - Logs are written via `tracing`; configure a subscriber in your application. Secrets are
   never logged.
 - Unknown keys trigger a reload at most once every 5 seconds.
-- `tests/test-key.pem` and `tests/test-cert.pfx` are for tests only.
+- `tests/test-key.pem` and `tests/test-cert.pfx` are test-only fixtures and are
+  excluded from the published crate.
 
 ## Commands
 ```
 cargo test --features sqlite,redis,certificate,postgres,dpapi,dpapi-ng
-# For Redis use DP_REDIS_URL; for PostgreSQL use DP_POSTGRES_URL
+# For Redis use DP_REDIS_URL; for PostgreSQL use DP_POSTGRES_URL.
+# Integration tests skip when their server URL is unset; CI sets
+# DP_TEST_REQUIRE_REDIS / DP_TEST_REQUIRE_POSTGRES (and *_TLS) so a missing
+# variable is a failure instead of a silent skip.
 # For Redis TLS/mTLS use DP_REDIS_TLS_URL, DP_REDIS_TLS_CA and
 # DP_REDIS_MTLS_URL, DP_REDIS_MTLS_CERT, DP_REDIS_MTLS_KEY
 # For the PostgreSQL TLS test use DP_POSTGRES_TLS_URL and DP_POSTGRES_TLS_CA
